@@ -911,7 +911,7 @@ if ($Broker) {
             if (!$Trial) { $auditCursor.Fatal='Initialization'; throw 'Critical audit initialization failed.' }
         }
         Write-GuardEvidence $state $sessionId 'SessionStarted' @{
-            GuardVersion = '2.6.0-rc.8'; Package = $packages[0].PackageFullName; Paths = $paths; BrokerPID = $PID
+            GuardVersion = '2.6.0-rc.9'; Package = $packages[0].PackageFullName; Paths = $paths; BrokerPID = $PID
             BrokerSHA256 = (Get-FileHash -LiteralPath $PSCommandPath).Hash
             ControllerPID = $ControllerId; ControllerStart = $ControllerStart; SecurityRecordId = $auditCursor.RecordId
         }

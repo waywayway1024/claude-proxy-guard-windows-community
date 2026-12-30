@@ -470,7 +470,7 @@ function Format-GuardSummary($Stats, $Outcome, $Node) {
     $reason = if ($Stats.Locked) { '触发保护锁定' } elseif ($Outcome -eq 'Completed') { '会话完成' } else { '保护检查未完成' }
     $codeText = if ($Stats.Code) { $Stats.Code } else { '未观察到' }
     $elapsed = [DateTimeOffset]::Now - $Stats.Start
-    "—— 本次网络安全报告 · v2.6.0-rc.8 · $($Stats.Start.ToString('MM-dd HH:mm')) 起，共 $([int]$elapsed.TotalSeconds) 秒 ——"
+    "—— 本次网络安全报告 · v2.6.0-rc.9 · $($Stats.Start.ToString('MM-dd HH:mm')) 起，共 $([int]$elapsed.TotalSeconds) 秒 ——"
     $level = Get-GuardReportLevel $Stats $Outcome
     "[$level] $reason · $verdict"
     if ($Stats.Interruption) { "中断原因  $($Stats.Interruption)" }
@@ -1642,7 +1642,7 @@ function Save-GuardSessionIndex($Directory, $Session, $Stats, $Outcome) {
     $file = Join-Path $folder ($Stats.Start.ToString('yyyyMMdd-HHmmss') + '-' + $Session + '.json')
     Complete-GuardSummaryGaps $Stats
     $index = [ordered]@{
-        Version='2.6.0-rc.8'; Session=$Session; Outcome=$Outcome; Level=Get-GuardReportLevel $Stats $Outcome
+        Version='2.6.0-rc.9'; Session=$Session; Outcome=$Outcome; Level=Get-GuardReportLevel $Stats $Outcome
         Start=$Stats.Start.ToString('o'); End=[DateTimeOffset]::Now.ToString('o')
         Gaps=@($Stats.Gaps.Clone().Keys); DetailRetention='Rotating'; DetailCompleteness='NotVerified'
     }

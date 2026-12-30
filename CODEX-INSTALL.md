@@ -1,14 +1,14 @@
 # 目标机 Codex 安装与验收手册
 
-适用项目为 [waywayway1024/claude-proxy-guard-windows-community](https://github.com/waywayway1024/claude-proxy-guard-windows-community)，版本为 **v2.6.0-rc.8 社区预发布版**。请使用用户当前 Windows 桌面。云端执行环境无法替代目标机。
+适用项目为 [waywayway1024/claude-proxy-guard-windows-community](https://github.com/waywayway1024/claude-proxy-guard-windows-community)，版本为 **v2.6.0-rc.9 社区预发布版**。请使用用户当前 Windows 桌面。云端执行环境无法替代目标机。
 
 ## 1. 给 Codex 的任务
 
-> 请在我这台 Windows 电脑上安装并验收 Claude Proxy Guard 社区版。打开 https://github.com/waywayway1024/claude-proxy-guard-windows-community ，先读 AGENTS.md 和 CODEX-INSTALL.md，使用固定版本 v2.6.0-rc.8。请直接负责下载、核验、环境检查、排查、安装、试运行、启用和正式验收，不要只给我操作清单。发现其他版本就停下保护原环境。由我本人在本地窗口确认 UAC、审计、节点和出口；启动或关闭 Claude 前须征得我同意。不要读取聊天、索取密码或输出隐私信息。最后给出实际通过项、未验证项和恢复方法。
+> 请在我这台 Windows 电脑上安装并验收 Claude Proxy Guard 社区版。打开 https://github.com/waywayway1024/claude-proxy-guard-windows-community ，先读 AGENTS.md 和 CODEX-INSTALL.md，使用固定版本 v2.6.0-rc.9。请直接负责下载、核验、环境检查、排查、安装、试运行、启用和正式验收，不要只给我操作清单。发现其他版本就停下保护原环境。由我本人在本地窗口确认 UAC、审计、节点和出口；启动或关闭 Claude 前须征得我同意。不要读取聊天、索取密码或输出隐私信息。最后给出实际通过项、未验证项和恢复方法。
 
 ## 2. 从 GitHub 下载
 
-使用目标机普通账户的 **64 位 Windows PowerShell 5.1**。先读 [AGENTS.md](AGENTS.md)、[SECURITY.md](SECURITY.md) 和 [发布说明](https://github.com/waywayway1024/claude-proxy-guard-windows-community/releases/tag/v2.6.0-rc.8)。命令应由 Codex 逐段执行。无需 Git、GitHub 账号、Python、Node 或额外 Codex 技能。
+使用目标机普通账户的 **64 位 Windows PowerShell 5.1**。先读 [AGENTS.md](AGENTS.md)、[SECURITY.md](SECURITY.md) 和 [发布说明](https://github.com/waywayway1024/claude-proxy-guard-windows-community/releases/tag/v2.6.0-rc.9)。命令应由 Codex 逐段执行。无需 Git、GitHub 账号、Python、Node 或额外 Codex 技能。
 
 下面的命令只下载、核验并解压，不启动 Claude。它从固定标签下载可阅读的脚本，核对发布页显示的脚本 SHA-256，再由脚本同时核对 ZIP 内置预期摘要和发布附件中的摘要。若系统策略禁止执行，请遵守设备策略。不要使用来源不明的代理下载站。
 
@@ -18,7 +18,7 @@ $work = Join-Path $env:LOCALAPPDATA ('GuardDownload-' + [guid]::NewGuid().ToStri
 New-Item -ItemType Directory -Path $work | Out-Null
 Set-Location -LiteralPath $work
 $repo = 'waywayway1024/claude-proxy-guard-windows-community'
-$tag = 'v2.6.0-rc.8'
+$tag = 'v2.6.0-rc.9'
 $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/tags/$tag"
 if ($release.tag_name -cne $tag -or $release.draft -or $release.body -notmatch 'Bootstrap SHA256 = ([A-Fa-f0-9]{64})') { throw '无法核实发布说明' }
 $pin = $Matches[1]
@@ -102,9 +102,45 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-Setup.ps1 -Actio
 再次 Inspect 核对社区版登记消失。告知用户日志和更新备份仍保留。卸载不会自动恢复 Windows 审计、Clash 或其他用户设置。仅在原来关闭、本次确实启用且无其他依赖时，经本人另行同意在管理员窗口运行 `auditpol.exe /set /subcategory:"{0CCE9226-69AE-11D9-BED3-505054503030}" /success:disable`，随后用 /get 核对。不要覆盖其他审计子类别。
 
 <a id="maintenance"></a>
-## 已有社区版的维护边界
+## 已安装的电脑如何更新
 
-- rc.8 同步了 v2.6.0 的运行时修复。安装向导只用于新部署或继续本次登记。已有部署先核对所属版本，不要直接覆盖、自动卸载或替用户执行维护。
-- 另附的 `sha256.json` 只用于从原始 rc.7 社区发布包到 rc.8 的维护核验。普通新安装不需要它。核对发布页的 Manifest SHA256，在独立目录保留 `package` 和同级 `review/sha256.json`。不要把清单文件解压进 package，不要自行生成或替换基准。
-- 已经得到维护授权且原部署空闲时，可在普通 Windows PowerShell 中从 package 运行 `.\Test-AndUpdateStrict.ps1 -ExpectedManifest <发布页的64位清单摘要>` 做只读检查。脚本检查清单、目录文件集合、社区安装归属及原版运行文件。已有其他部署、存在残留、核验不通过或无权限时停止，不要提权绕过。
-- 实际升级及恢复需要单独的目标机维护授权和验证，尚未通过实体机升级验收。请勿让 Codex 在首次安装流程中执行 Apply、管理员测试或抓包。抓包入口已移除旧的 Update 参数。
+### rc.9 及以后
+
+平时双击桌面 **Claude（社区版代理保护）** 即可。用普通权限启动，先退出正在运行的 Claude 和其他保护窗口。试运行、已提权启动和卸载中的安装不会触发自动升级。
+
+- 没有适用于当前版本的升级路径时，照常进入保护启动。通道请求超时（约 4 秒）或网络不可达时提示一次并使用原版本，原有代理、锁定和出口检查仍有效。
+- 有适配版本时，自动下载并核验附件、运行完整离线回归、申请同账户 UAC、备份和更新 9 个运行文件。回归通常需要数分钟，请勿重复双击。Windows 可能分别为更新和正常保护弹出权限请求。升级成功后自动进入新版，单次启动最多升级一次。
+- 取消 UAC、附件失败、清单不匹配或未能确认升级结果时，本次不启动 Claude。不要改用原始 Claude 快捷方式。关闭更新窗口后重试。如果出现未完成恢复提示，请保留 Updates 备份和 last-update.log，先核实恢复状态。失败时可能只留下下载缓存，不能据此判断安装完成。
+- 自动升级不执行真实 WFP 集成测试，不改变用户批准的节点和出口基准。升级后按第 5 节复核实际会话。
+
+### rc.8 一次性接入
+
+rc.8 启动器没有自动检查代码。仅当用户明确要求升级已有社区版，且原版运行文件能与 rc.8 发布清单匹配时，才执行以下维护流程。更旧版本和其他部署应停下核对，不要直接覆盖。
+
+把下面这段发给目标机的本地 Codex 即可。
+
+> 请把这台电脑已有的 Claude Proxy Guard Windows 社区版 rc.8 升级到 rc.9，接入启动自动更新。按 https://github.com/waywayway1024/claude-proxy-guard-windows-community/blob/v2.6.0-rc.9/CODEX-INSTALL.md 的维护章节执行，保留现有配置和备份。发现非社区安装、文件不符、Claude 正在运行或已有保护会话时停下。由我确认 UAC，验收启动前先征得我同意。
+
+按照本文前面的下载步骤得到 `$package`、`$release`、`$repo` 和 `$tag`。使用干净的本地目录，保持 package 内文件不变。只下载并解压，跳过首次登记、试运行和激活。在同一个普通 Windows PowerShell 5.1 窗口执行以下命令。
+
+```powershell
+if ($tag -cne 'v2.6.0-rc.9' -or $release.body -notmatch 'Manifest SHA256 = ([A-F0-9]{64})') { throw '无法核实升级清单' }
+$digest = $Matches[1]
+$review = Join-Path (Split-Path $package -Parent) 'review'
+New-Item -ItemType Directory -Path $review | Out-Null
+$manifest = Join-Path $review 'sha256.json'
+Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/$repo/releases/download/$tag/sha256.json" -OutFile $manifest
+if ((Get-FileHash -LiteralPath $manifest).Hash -cne $digest) { throw '清单校验失败' }
+$driver = Join-Path $package 'Test-AndUpdateStrict.ps1'
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $driver -ExpectedManifest $digest
+if ($LASTEXITCODE -ne 0) { throw '检查失败，停止升级' }
+```
+
+确认安装归属、版本、空闲状态和审核结果后继续。自动流程和以下命令均使用 Defer 跳过需要单独授权的真实 WFP 测试。请勿用提权窗口代替普通阶段。
+
+```powershell
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $driver -Apply -ExpectedManifest $digest -WfpTests Defer
+if ($LASTEXITCODE -ne 0) { throw '升级未确认，请检查恢复状态' }
+```
+
+核对安装目录 last-update.log 的成功标记和 RestoreId，检查实际安装的 9 个运行文件与清单 candidate 摘要一致，保留原始备份。经同意后打开社区快捷方式并按第 5 节验收。出现失败时先检查事务是否已自动恢复。不得删除 .paused 标记、清空锁、重设出口或自行解除阻断。

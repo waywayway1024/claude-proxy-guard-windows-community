@@ -2,23 +2,23 @@
 
 让目标电脑上的 Codex 帮你安装和验收 Claude Desktop 的代理保护。适用于 **Windows PowerShell 5.1 x64、打包版 Claude Desktop、Clash Verge Rev 和具体的 Shadowsocks 节点**。
 
-[下载安装包](https://github.com/waywayway1024/claude-proxy-guard-windows-community/releases/download/v2.6.0-rc.8/ClaudeProxyGuard-Community-v2.6.0-rc.8.zip) · [发布说明与校验值](https://github.com/waywayway1024/claude-proxy-guard-windows-community/releases/tag/v2.6.0-rc.8) · [完整教程](CODEX-INSTALL.md) · [安全说明](SECURITY.md) · [MIT](LICENSE)
+[下载安装包](https://github.com/waywayway1024/claude-proxy-guard-windows-community/releases/download/v2.6.0-rc.9/ClaudeProxyGuard-Community-v2.6.0-rc.9.zip) · [发布说明与校验值](https://github.com/waywayway1024/claude-proxy-guard-windows-community/releases/tag/v2.6.0-rc.9) · [完整教程](CODEX-INSTALL.md) · [安全说明](SECURITY.md) · [MIT](LICENSE)
 
-**v2.6.0-rc.8 预发布，首次请在可恢复的独立 Windows 设备上测试。** 这是社区项目，与 Anthropic、OpenAI、Clash Verge Rev 无隶属关系。
+**v2.6.0-rc.9 预发布，首次请在可恢复的独立 Windows 设备上测试。** 这是社区项目，与 Anthropic、OpenAI、Clash Verge Rev 无隶属关系。
 
-## rc.8 同步内容
+## 启动自动更新
 
-本版合入 v2.6.0 稳定版的 B01–B08 修复，保留社区版独立部署和单端口许可。重点包括 WFP 许可释放结果、关停与解锁顺序、恢复凭据校验、升级前文件核验、进程身份关联与会话终审。进程快速退出或 PID 重用造成的身份缺口仍需报告，不把辅助关联当作完整证明。
+从 rc.9 开始，双击原来的 **Claude（社区版代理保护）** 即可。没有可用更新时照常启动。有适配的新版本时，启动器会完成下载、校验、离线回归、备份和更新，然后继续启动。回归需要几分钟，Windows 管理员确认仍由本人处理。无需常驻服务或第二个快捷方式。
 
-新设备按下面的指令操作。已有 rc.7 的设备请保留现有部署，阅读 [维护边界](CODEX-INSTALL.md#maintenance)。首次安装向导不会自动升级旧安装。
+检查网络超时会沿用当前保护版本。已发现更新但校验或升级失败时停止本次启动，避免加载未确认的文件。原有 rc.8 用户需要先进行[一次性升级](CODEX-INSTALL.md#maintenance)。新设备直接安装 rc.9。
 
 ## 最简单的用法
 
 在目标电脑打开 Codex，复制下面整段。无需登录本项目的 GitHub 账号。
 
-> 请在我这台 Windows 电脑上安装并验收 Claude Proxy Guard 社区版。打开 https://github.com/waywayway1024/claude-proxy-guard-windows-community ，先读 AGENTS.md 和 CODEX-INSTALL.md，使用固定版本 v2.6.0-rc.8。请直接负责下载、核验、环境检查、排查、安装、试运行、启用和正式验收，不要只给我操作清单。发现其他版本就停下保护原环境。由我本人在本地窗口确认 UAC、审计、节点和出口；启动或关闭 Claude 前须征得我同意。不要读取聊天、索取密码或输出隐私信息。最后给出实际通过项、未验证项和恢复方法。
+> 请在我这台 Windows 电脑上安装并验收 Claude Proxy Guard 社区版。打开 https://github.com/waywayway1024/claude-proxy-guard-windows-community ，先读 AGENTS.md 和 CODEX-INSTALL.md，使用固定版本 v2.6.0-rc.9。请直接负责下载、核验、环境检查、排查、安装、试运行、启用和正式验收，不要只给我操作清单。发现其他版本就停下保护原环境。由我本人在本地窗口确认 UAC、审计、节点和出口；启动或关闭 Claude 前须征得我同意。不要读取聊天、索取密码或输出隐私信息。最后给出实际通过项、未验证项和恢复方法。
 
-Codex 没有浏览器搜索结果时，直接打开 [固定版本教程](https://github.com/waywayway1024/claude-proxy-guard-windows-community/blob/v2.6.0-rc.8/CODEX-INSTALL.md)。无需安装额外 Skill。若 Codex 只能在云端执行，必须先切换到能访问目标机桌面的本地会话。
+Codex 没有浏览器搜索结果时，直接打开 [固定版本教程](https://github.com/waywayway1024/claude-proxy-guard-windows-community/blob/v2.6.0-rc.9/CODEX-INSTALL.md)。无需安装额外 Skill。若 Codex 只能在云端执行，必须先切换到能访问目标机桌面的本地会话。
 
 ## 你和 Codex 各自做什么
 
@@ -48,3 +48,12 @@ Codex 没有浏览器搜索结果时，直接打开 [固定版本教程](https:/
 ## 开发验证
 
 普通权限 Windows PowerShell 5.1 在独立源码副本中运行 `.\Test-Candidate.ps1 -Full`。默认套件使用临时数据和测试进程。单独的管理员测试涉及真实 WFP、审计或抓包，未经单独授权不要执行。
+
+## 发布维护
+
+自动更新只认本仓库 main 分支的 `update-channel.json`。每条记录明确允许一个起始版本升级到一个更高版本，发布 Release 本身不会触发安装。首次发布通道为空。
+
+1. 在新版本同步启动器中的版本常量、下载脚本、报告和文档。保留 Test-AndUpdateStrict.ps1 的参数约定。按当前版本生成独立的 ZIP 和 sha256.json，后者列出所有文件的 path、candidate 和原版本 baseline。包内只允许项目根目录、skill 和 tests 中的源码、文档及 LICENSE，通道文件留在仓库外层，不放进安装包。
+2. 完成独立测试和真实升级验收。将附件发布到同仓库标签，核实匿名下载结果、SHA-256 以及 9 个运行文件的基准，保留旧附件。
+3. 最后在通道的 updates 数组中加入对象，from 和 to 使用带 v 的完整版本号，zip 和 manifest 使用对应公开附件的 64 位大写 SHA-256。每个 from 只保留一条记录。保留历史路径让落后多个版本的电脑逐次启动升级。不要把未验收的候选版自动推送给用户。
+

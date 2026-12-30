@@ -2,6 +2,7 @@
     [Parameter(Mandatory)][ValidateSet('Inspect','Setup','Trial','Activate','Uninstall','UpdateStrictMonitoring','RestoreStrictMonitoring','SyncStrictPaths')][string]$Action,
     [ValidatePattern('^[a-f0-9]{32}$')][string]$RestoreId,
     [hashtable]$ExpectedBaseline,
+    [hashtable]$WaitingLauncher,
     [switch]$SyncBeforeUpdate
 )
 
@@ -88,7 +89,7 @@ if ($Action -eq 'SyncStrictPaths') {
 if ($Action -in 'UpdateStrictMonitoring','RestoreStrictMonitoring') {
     if (!(Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw 'Strict installation missing.' }
     . (Join-Path $PSScriptRoot 'Guard-Update.ps1')
-    $idleCheck={ Assert-StandaloneMaintenance $target; Assert-GuardUpdateIdle }
+    $idleCheck={ Assert-StandaloneMaintenance $target; Assert-GuardUpdateIdle $WaitingLauncher }
     if ($Action -eq 'RestoreStrictMonitoring') {
         if (!$RestoreId) { throw 'Specify the verified backup ID.' }
         Invoke-GuardFileUpdate -Root $target -RestoreId $RestoreId -CheckIdle $idleCheck

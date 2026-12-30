@@ -66,7 +66,7 @@ function Confirm-Idle {
     $check=Open-GuardUpdateLock $target -ReadOnly
     try {
         $null=Get-GuardPendingUpdateId $target
-        Assert-GuardUpdateIdle
+        Assert-GuardUpdateIdle $waitingLauncher
         if($elevated){Assert-GuardCleanIsolation $target}
     } finally { $check.Dispose() }
 }
@@ -78,7 +78,7 @@ function Invoke-OfflineGate($PowerShell,$Suite) {
         if($last -cmatch '^Running Test-[a-zA-Z0-9-]+\.ps1$'){$count++}
         Write-Output $_
     }
-    if($LASTEXITCODE -ne 0 -or $count -ne 39 -or $last -cne 'PASS 39 isolated test scripts'){throw 'Full offline regression incomplete. No elevation.'}
+    if($LASTEXITCODE -ne 0 -or $count -ne 40 -or $last -cne 'PASS 40 isolated test scripts'){throw 'Full offline regression incomplete. No elevation.'}
 }
 function Start-ApprovedStage {
     $me=[Diagnostics.Process]::GetCurrentProcess()
@@ -132,7 +132,7 @@ function Invoke-AdminUpdate {
         Assert-InstalledBaseline $target $snapshot
         $expected=@{}
         foreach($name in Get-GuardUpdateFiles){$expected[$name]=$snapshot["skill/$name"].baseline}
-        & (Join-Path $PSScriptRoot 'Install-Strict.ps1') -Action UpdateStrictMonitoring -SyncBeforeUpdate -ExpectedBaseline $expected |
+        & (Join-Path $PSScriptRoot 'Install-Strict.ps1') -Action UpdateStrictMonitoring -SyncBeforeUpdate -ExpectedBaseline $expected -WaitingLauncher $waitingLauncher |
             Tee-Object -Variable transaction | Add-Content $log -Encoding UTF8
         if (($transaction -join ' ') -notmatch 'Updated and verified\. RestoreId=[0-9a-f]{32}') {throw 'Missing transaction confirmation.'}
         Add-Content $log "PASS: verified transaction. WFP test selection=$WfpTests" -Encoding UTF8
@@ -159,6 +159,13 @@ try{
     . (Join-Path $PSScriptRoot 'Guard-Update.ps1')
     . (Join-Path $PSScriptRoot 'Guard-Setup.ps1')
     Assert-StandaloneMaintenance $target
+    $waitingLauncher=$null
+    if ($mode -eq 'Elevated') {
+        Assert-Caller
+        $waitingLauncher=Get-CommunityWaitingLauncher $CallerId $target
+    } elseif ($mode -eq 'Apply') {
+        $waitingLauncher=Get-CommunityWaitingLauncher $PID $target
+    }
     Assert-InstalledBaseline $target $snapshot
     $null=Get-GuardPendingUpdateId $target
     "Verified reviewed snapshot ($($snapshot.Count) files) and installed baseline. Phase=$mode"

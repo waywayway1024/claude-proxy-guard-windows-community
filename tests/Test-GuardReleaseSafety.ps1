@@ -95,11 +95,11 @@ $ps=Join-Path $PSHOME 'powershell.exe'
 $log=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N')+'.log')
 $scriptPath=$log+'.ps1'
 try {
-    foreach($line in 'exit 0',"'PASS 27 isolated test scripts'","'PASS 39 isolated test scripts'; exit 2") {
+    foreach($line in 'exit 0',"'PASS 27 isolated test scripts'","'PASS 40 isolated test scripts'; exit 2") {
         [IO.File]::WriteAllText($scriptPath,$line)
-        Reject {Invoke-UpdateFixture $scriptPath 'PASS 39 isolated test scripts'} 'Incomplete or failed'
+        Reject {Invoke-UpdateFixture $scriptPath 'PASS 40 isolated test scripts'} 'Incomplete or failed'
     }
-    [IO.File]::WriteAllText($scriptPath,"'PASS 39 isolated test scripts'")
-    Invoke-UpdateFixture $scriptPath 'PASS 39 isolated test scripts'
+    [IO.File]::WriteAllText($scriptPath,"'PASS 40 isolated test scripts'")
+    Invoke-UpdateFixture $scriptPath 'PASS 40 isolated test scripts'
 } finally {[IO.File]::Delete($scriptPath);[IO.File]::Delete($log)}
 'PASS incomplete, stale and failed test output refused'

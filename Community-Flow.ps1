@@ -1,6 +1,6 @@
 ﻿# Pure decision functions shared by the local wizard and offline tests.
 function Get-CommunityAction($Report) {
-    if ($Report.Version -cne '2.6.0-rc.8' -or !$Report.WindowsPowerShell51) {return 'Stop'}
+    if ($Report.Version -cne '2.6.0-rc.9' -or !$Report.WindowsPowerShell51) {return 'Stop'}
     if ($Report.Running -ne $false) {return 'Stop'}
     switch ($Report.Stage) {
         'New' {

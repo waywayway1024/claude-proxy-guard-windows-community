@@ -288,7 +288,7 @@ function Test-OtherGuard {
 
 function Show-SetupStatus {
     $result=[ordered]@{
-        Version='2.6.0-rc.8'; WindowsPowerShell51=($PSVersionTable.PSVersion.Major -eq 5 -and $PSVersionTable.PSVersion.Minor -eq 1 -and [Environment]::Is64BitProcess)
+        Version='2.6.0-rc.9'; WindowsPowerShell51=($PSVersionTable.PSVersion.Major -eq 5 -and $PSVersionTable.PSVersion.Minor -eq 1 -and [Environment]::Is64BitProcess)
         Elevated=$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
         ClaudeInstalled=$null; Package='Unknown'; Running=$null; ShortcutExists=$null; ExistingInstall=$null
         CoreInstalled=$null; CoreSource='Unknown'; CoreChannel='Unknown'; CurlInstalled=$null

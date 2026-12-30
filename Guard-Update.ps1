@@ -19,12 +19,33 @@ function Assert-GuardOptionalItem($Path) {
     }
 }
 
-function Assert-GuardUpdateIdle {
+function Get-CommunityWaitingLauncher([int]$DriverId,[string]$Root) {
+    $driver=Get-CimInstance Win32_Process -Filter "ProcessId=$DriverId" -Property ParentProcessId -ErrorAction Stop
+    if (!$driver.ParentProcessId) {return}
+    $proc=Get-CimInstance Win32_Process -Filter "ProcessId=$($driver.ParentProcessId)" -Property ProcessId,CommandLine -ErrorAction Stop
+    if (!$proc.CommandLine) {return}
+    $id=(Read-SetupManifest $Root).InstallId
+    $launcher=[regex]::Escape((Join-Path $Root 'Start-ClaudeGuard.ps1'))
+    if ($proc.CommandLine -notmatch ('\s-File\s+"'+$launcher+'"\s+-Strict\s+-Node\s+"?'+$id+'"?\s*$')) {return}
+    $parent=[Diagnostics.Process]::GetProcessById($proc.ProcessId)
+    try {
+        if ($parent.Path -ine "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe") {throw 'Unexpected update parent.'}
+        @{Id=$proc.ProcessId;Ticks=$parent.StartTime.ToFileTimeUtc();Line=$proc.CommandLine}
+    } finally {$parent.Dispose()}
+}
+function Test-CommunityWaitingLauncher($Proc,$Waiting) {
+    if (!$Waiting -or $Proc.ProcessId -ne $Waiting.Id -or $Proc.CommandLine -cne $Waiting.Line) {return $false}
+    $parent=[Diagnostics.Process]::GetProcessById($Proc.ProcessId)
+    try {return !$parent.HasExited -and $parent.StartTime.ToFileTimeUtc() -eq $Waiting.Ticks}
+    finally {$parent.Dispose()}
+}
+function Assert-GuardUpdateIdle($Waiting=$null) {
     if (Get-Process Claude,MihomoStrict,ProbeCurl -ErrorAction SilentlyContinue) { throw 'Close Claude and the active guard first.' }
     # Legacy controllers lack the shared version lock. Inspect only script names, never log arguments.
     foreach ($proc in (Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -Property ProcessId,CommandLine -ErrorAction Stop)) {
         try {
             if ($proc.ProcessId -ne $PID -and $proc.CommandLine -match '(?i)(?:^|[\\/\s"''])(?:Start-ClaudeGuard(?:StrictBroker)?|Unlock-ClaudeGuardStrict)\.ps1(?:["''\s]|$)') {
+                if (Test-CommunityWaitingLauncher $proc $Waiting) {continue}
                 throw 'A guard startup, broker or unlock is still running. Wait for it to finish.'
             }
         } finally { if ($proc -is [IDisposable]) { $proc.Dispose() } }
