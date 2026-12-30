@@ -36,6 +36,67 @@ function Get-StrictEvidence($sample) {
     return $result
 }
 
+# Only a Ready produced by manual recovery carries this reference. Read just
+# the two complete records at its original byte offset, never a prior unlock.
+function Test-StrictUnlockReceipt($Directory,$Receipt) {
+    # The writer passes a hashtable. A persisted receipt must be a JSON object.
+    if (($Receipt -isnot [hashtable] -and $Receipt -isnot [pscustomobject]) -or
+        $Receipt.Id -isnot [string] -or $Receipt.Id -cnotmatch '\A[a-f0-9]{32}\z' -or
+        ($Receipt.Offset -isnot [int] -and $Receipt.Offset -isnot [long]) -or $Receipt.Offset -lt 0) {
+        return $false
+    }
+    $file=$line=$null
+    try {
+        $file=[IO.File]::OpenRead((Join-Path $Directory 'strict-events.jsonl'))
+        $offset=[long]$Receipt.Offset
+        if ($offset -ge $file.Length) { return $false }
+        # A torn prior line is preserved by inserting one LF at the recorded offset.
+        $file.Position=$offset
+        if ($file.ReadByte() -ne 10) {
+            if ($offset -gt 0) {
+                $file.Position=$offset-1
+                if ($file.ReadByte() -ne 10) { return $false }
+            } else { $file.Position=0 }
+        }
+        $utf8=[Text.UTF8Encoding]::new($false,$true)
+        $buffer=[byte[]]::new(4096)
+        $line=[IO.MemoryStream]::new()
+        $pos=$end=0
+        foreach ($kind in 'ManualUnlockVerified','ManuallyUnlocked') {
+            # Frame bytes before decoding. Never decode unrelated bytes after the second LF.
+            $line.SetLength(0)
+            do {
+                if ($pos -eq $end) {
+                    $end=$file.Read($buffer,0,$buffer.Length)
+                    if (!$end) { return $false }
+                    $pos=0
+                }
+                $lf=[Array]::IndexOf($buffer,[byte]10,$pos,($end-$pos))
+                $next=if ($lf -lt 0) { $end } else { $lf }
+                if ($line.Length+($next-$pos) -gt 3*65536) { return $false }
+                $line.Write($buffer,$pos,($next-$pos))
+                $pos=$next
+            } while ($lf -lt 0)
+            $pos++
+            $text=$utf8.GetString($line.GetBuffer(),0,[int]$line.Length)
+            # ConvertFrom-Json may unwrap a one-element top-level array.
+            if ($text.Length -gt 65536 -or !$text.TrimStart().StartsWith('{')) { return $false }
+            $event=$text | ConvertFrom-Json -ErrorAction Stop
+            $want=if($kind -eq 'ManualUnlockVerified'){'PendingCommit'}else{'Ready'}
+            if ($event.Result -isnot [pscustomobject] -or $event.Type -isnot [string] -or
+                $event.Result.UnlockId -isnot [string] -or $event.Result.Status -isnot [string] -or
+                ![string]::Equals($event.Type,$kind,[StringComparison]::Ordinal) -or
+                ![string]::Equals($event.Result.UnlockId,$Receipt.Id,[StringComparison]::Ordinal) -or
+                ![string]::Equals($event.Result.Status,$want,[StringComparison]::Ordinal)) { return $false }
+        }
+        return $true
+    } catch { return $false }
+    finally {
+        if ($line) { $line.Dispose() }
+        if ($file) { $file.Dispose() }
+    }
+}
+
 function Read-StrictState([string]$Directory) {
     $path = Join-Path $Directory 'strict-state.json'
     if (!(Test-Path -LiteralPath $path)) { throw 'Trusted state is missing. Manual confirmation is required.' }
@@ -43,14 +104,18 @@ function Read-StrictState([string]$Directory) {
     if ($state.Version -ne 1 -or $state.Status -cnotin 'Ready','Monitoring','LOCKDOWN' -or !$state.Baseline) {
         throw 'Trusted state is invalid. Manual confirmation is required.'
     }
+    if ($state.Status -ceq 'Ready' -and $state.PSObject.Properties['UnlockReceipt'] -and
+        !(Test-StrictUnlockReceipt $Directory $state.UnlockReceipt)) { $state.Status='LOCKDOWN' }
     return $state
 }
 
-function Write-StrictState([string]$Directory, [string]$Status, $Baseline) {
+function Write-StrictState([string]$Directory, [string]$Status, $Baseline, $UnlockReceipt) {
     $path = Join-Path $Directory 'strict-state.json'
     $temporary = Join-Path $Directory ([guid]::NewGuid().ToString('N') + '.tmp')
     $backup = $temporary + '.bak'
-    $json = @{ Version = 1; Status = $Status; Baseline = $Baseline } | ConvertTo-Json -Depth 4 -Compress
+    $record = @{ Version = 1; Status = $Status; Baseline = $Baseline }
+    if ($UnlockReceipt) { $record.UnlockReceipt=$UnlockReceipt }
+    $json = $record | ConvertTo-Json -Depth 4 -Compress
     try {
         $file = [IO.File]::Open($temporary, 'CreateNew', 'Write', 'None')
         try {
@@ -74,7 +139,19 @@ function Write-StrictEvent([string]$Directory, [string]$Type, $Baseline, $Observ
         Observed = $Observed
         Result = $Result
     } | ConvertTo-Json -Depth 5 -Compress
-    [IO.File]::AppendAllText((Join-Path $Directory 'strict-events.jsonl'), $entry + [Environment]::NewLine)
+    $file=[IO.File]::Open((Join-Path $Directory 'strict-events.jsonl'),'OpenOrCreate','ReadWrite','Read')
+    try {
+        if ($file.Length) {
+            $file.Position=$file.Length-1
+            if ($file.ReadByte() -ne 10) {
+                Write-Warning 'Unterminated strict event preserved; starting a separate line.'
+                $file.WriteByte(10)
+            }
+        }
+        $bytes=[Text.Encoding]::UTF8.GetBytes($entry + [Environment]::NewLine)
+        $file.Write($bytes,0,$bytes.Length)
+        if ($Result.UnlockId) { $file.Flush($true) }
+    } finally { $file.Dispose() }
 }
 
 function Assert-TrustedEvidence($Baseline, $Observed) {
@@ -91,10 +168,15 @@ function Confirm-ClaudeGuardStrictState {
     param(
         [Parameter(Mandatory)][string]$StateDirectory,
         [Parameter(Mandatory)][scriptblock]$Observe,
-        [switch]$AcceptNewBaseline
+        [switch]$AcceptNewBaseline,
+        [IO.FileStream]$SessionLock,
+        [scriptblock]$BeforeCommit
     )
     $ErrorActionPreference = 'Stop'
-    $lock = Open-StrictStateLock $StateDirectory
+    $lock = $SessionLock
+    if (!$lock) { $lock = Open-StrictStateLock $StateDirectory }
+    elseif (!$lock.CanWrite -or $lock.Name -ine [IO.Path]::GetFullPath((Join-Path $StateDirectory 'strict-session.lock')) -or
+            $lock.Length -gt 1 -or $AcceptNewBaseline -or !$BeforeCommit) { throw 'Invalid recovery lock or verification context.' }
     try {
         $observed = Get-StrictEvidence (& $Observe)
         if ($AcceptNewBaseline) {
@@ -107,10 +189,43 @@ function Confirm-ClaudeGuardStrictState {
             Assert-TrustedEvidence $baseline $observed
             $action = 'ManuallyUnlocked'
         }
-        Write-StrictEvent $StateDirectory $action $(if ($state) { $state.Baseline }) $observed @{ PreviousStatus = $state.Status; Status = 'Ready' }
-        Write-StrictState $StateDirectory 'Ready' $baseline
-        if ($lock.Length) { $lock.SetLength(0); $lock.Flush($true) }
-    } finally { $lock.Dispose() }
+        $result = @{ PreviousStatus = $state.Status; Status = 'Ready' }
+        if ($AcceptNewBaseline) {
+            Write-StrictEvent $StateDirectory $action $(if ($state) { $state.Baseline }) $observed $result
+            Write-StrictState $StateDirectory 'Ready' $baseline
+            if ($lock.Length) { $lock.SetLength(0); $lock.Flush($true) }
+            return
+        }
+        if ($SessionLock -and $state.Status -cne 'LOCKDOWN' -and !($state.Status -ceq 'Ready' -and $lock.Length -eq 1)) {
+            throw 'Recovery requires LOCKDOWN.'
+        }
+        if ($BeforeCommit) { $null = & $BeforeCommit }
+        # Protect Ready during replacement. No successful unlock event before the state commit.
+        $lock.SetLength(1)
+        $lock.Flush($true)
+        try {
+            $receipt=$null
+            if ($SessionLock) {
+                $log=[IO.FileInfo]::new((Join-Path $StateDirectory 'strict-events.jsonl'))
+                $receipt=@{Id=[guid]::NewGuid().ToString('N'); Offset=$(if($log.Exists){$log.Length}else{0})}
+                $result.UnlockId=$receipt.Id
+            }
+            Write-StrictState $StateDirectory 'Ready' $baseline $receipt
+            if ($SessionLock) {
+                # A crash after marker removal must still leave evidence of verification.
+                Write-StrictEvent $StateDirectory 'ManualUnlockVerified' $state.Baseline $observed @{ Status='PendingCommit'; UnlockId=$receipt.Id }
+            }
+            $lock.SetLength(0)
+            $lock.Flush($true)
+            Write-StrictEvent $StateDirectory $action $state.Baseline $observed $result
+            if ($receipt -and !(Test-StrictUnlockReceipt $StateDirectory $receipt)) { throw 'Manual unlock receipt incomplete.' }
+        } catch {
+            $failure = $_
+            try { $lock.SetLength(1); $lock.Flush($true) } catch { Write-Warning 'Unlock fallback marker failed.' }
+            try { Write-StrictState $StateDirectory 'LOCKDOWN' $baseline } catch { Write-Warning 'Unlock rollback failed.' }
+            throw $failure
+        }
+    } finally { if (!$SessionLock) { $lock.Dispose() } }
 }
 
 function Confirm-GuardIPv4Migration {
@@ -165,6 +280,39 @@ function Confirm-GuardIPv4Migration {
     } finally { $lock.Dispose() }
 }
 
+function Complete-StrictPendingAudit($Directory, $Pending, $Lock, [scriptblock]$Check, [scriptblock]$Record) {
+    if (!$Pending.Baseline -or !$Lock.CanWrite) { throw 'Missing final audit context.' }
+    try {
+        & $Check
+        if ($Lock.Length -or (Read-StrictState $Directory).Status -cne 'Monitoring') {
+            throw 'Unexpected state during final audit.'
+        }
+        Write-StrictState $Directory 'Ready' $Pending.Baseline
+    } catch {
+        $cause=$_
+        $result=@{Status='LOCKDOWN'; PreviousStatus='Monitoring'; Lease='Released'
+            Processes='AlreadyExited'; Error=$cause.Exception.Message; Stage='FinalAudit'}
+        try { Write-StrictState $Directory 'LOCKDOWN' $Pending.Baseline }
+        catch {
+            $result.StateError=$_.Exception.Message
+            try { $Lock.SetLength(1); $Lock.Flush($true) }
+            catch { $result.MarkerError=$_.Exception.Message }
+        }
+        try { Write-StrictEvent $Directory 'FinalAudit' $Pending.Baseline $null $result }
+        catch { $result.EventError=$_.Exception.Message }
+        try { & $Record 'Lockdown' $result } catch { Write-Warning $_.Exception.Message }
+        throw $cause
+    }
+}
+
+function Get-StrictReleaseTime($Lease) {
+    if ($Lease.PSObject.Properties['ReleaseConfirmedUtc'] -or $Lease.PSObject.Methods['CloseClean']) {
+        if (!$Lease.ReleaseConfirmedUtc) { throw 'Guard supervisor release unconfirmed.' }
+        return $Lease.ReleaseConfirmedUtc
+    }
+    return [DateTimeOffset]::UtcNow.ToString('o')
+}
+
 function Invoke-ClaudeGuardStrictSession {
     [CmdletBinding()]
     param(
@@ -178,7 +326,8 @@ function Invoke-ClaudeGuardStrictSession {
         [scriptblock]$VerifyNormalExit = {},
         [scriptblock]$StopForwarding = {},
         [scriptblock]$BeforeProcessStop = {},
-        [IO.FileStream]$SessionLock
+        [IO.FileStream]$SessionLock,
+        [hashtable]$PendingAudit
     )
     $ErrorActionPreference = 'Stop'
     $lock = $SessionLock
@@ -206,14 +355,15 @@ function Invoke-ClaudeGuardStrictSession {
             throw 'LOCKDOWN requires manual confirmation.'
         }
 
-        try { & $RecordEvidence 'BeforePreflight' $null } catch { Write-Warning $_.Exception.Message }
         $stage = 'Preflight'
         try {
+            # Persist the active session before any preflight callback can be interrupted.
+            # Monitoring is a recovery marker, never authorization to acquire the lease.
+            Write-StrictState $StateDirectory 'Monitoring' $state.Baseline
+            try { & $RecordEvidence 'BeforePreflight' $null } catch { Write-Warning $_.Exception.Message }
             $observed = & $Observe
             $observed = Get-StrictEvidence $observed
             Assert-TrustedEvidence $state.Baseline $observed
-            # A hard kill leaves this marker behind and Windows removes the process-owned lease.
-            Write-StrictState $StateDirectory 'Monitoring' $state.Baseline
             $stage = 'AcquireProxyLease'
             $lease = & $AcquireProxyLease
             if ($lease -isnot [IDisposable]) { throw 'The WFP proxy lease was not established.' }
@@ -232,11 +382,15 @@ function Invoke-ClaudeGuardStrictSession {
             $stage = 'CloseProxyLease'
             $shutdown.CloseAttempted = $true
             if ($lease.PSObject.Methods['CloseClean']) { $lease.CloseClean() } else { $lease.Dispose() }
-            $shutdown.LeaseReleasedUtc = if ($lease.ReleaseConfirmedUtc) { $lease.ReleaseConfirmedUtc } else { [DateTimeOffset]::UtcNow.ToString('o') }
+            $shutdown.LeaseReleasedUtc = Get-StrictReleaseTime $lease
             $lease = $null
             $null = & $StopForwarding $shutdown
             & $VerifyNormalExit
-            Write-StrictState $StateDirectory 'Ready' $state.Baseline
+            # Keep Monitoring durable until the broker completes its post-cleanup Security tail.
+            if ($null -ne $PendingAudit) {
+                if (!$SessionLock) { throw 'Deferred audit requires the exclusive session lock.' }
+                $PendingAudit.Baseline=$state.Baseline
+            } else { Write-StrictState $StateDirectory 'Ready' $state.Baseline }
             try { & $RecordEvidence 'LeaseReleased' $shutdown } catch { Write-Warning $_.Exception.Message }
         } catch {
             $failure = $_
@@ -246,10 +400,13 @@ function Invoke-ClaudeGuardStrictSession {
                 try {
                     if (!$shutdown.CloseAttempted) {
                         $lease.Dispose()
-                        $shutdown.LeaseReleasedUtc = [DateTimeOffset]::UtcNow.ToString('o')
+                        $shutdown.LeaseReleasedUtc = Get-StrictReleaseTime $lease
                     }
                 } catch { $result.ReleaseError = $_.Exception.Message }
-                if ($lease.ReleaseConfirmedUtc) { $shutdown.LeaseReleasedUtc=$lease.ReleaseConfirmedUtc }
+                if ($shutdown.CloseAttempted -and $lease.ReleaseConfirmedUtc) {
+                    # A non-clean supervisor exit can still confirm the release independently.
+                    $shutdown.LeaseReleasedUtc=$lease.ReleaseConfirmedUtc
+                }
                 $lease=$null
                 $result.Lease=if ($shutdown.LeaseReleasedUtc) { 'Released' } else { 'Unconfirmed' }
             } elseif ($shutdown.LeaseReleasedUtc) { $result.Lease = 'Released' }
@@ -685,6 +842,15 @@ function Resolve-StrictAsn($Replies, [Net.IPAddress]$Address, [string]$Query, [s
     @{ ASN = $values[0]; Sources = $report }
 }
 
+function Close-StrictProbeLease($Lease, $ProbeFailure) {
+    try { $Lease.Dispose() }
+    catch {
+        # Never let cancellation classify a failed release as a successful worker join.
+        if ($ProbeFailure) { throw "$($_.Exception.Message) | Probe: $($ProbeFailure.Exception.Message)" }
+        throw
+    }
+}
+
 function Get-ClaudeGuardProxyIPv4Evidence {
     [CmdletBinding()]
     param(
@@ -700,6 +866,7 @@ function Get-ClaudeGuardProxyIPv4Evidence {
     $ErrorActionPreference = 'Stop'
     $Cancellation.ThrowIfCancellationRequested()
     $lease = [ClaudeGuardWfpPaths]::OpenPinnedIPv4Lease($ProbePolicy, [string[]]@($ProbePath), [Net.IPAddress]::Loopback, [uint16]$ProxyPort)
+    $probeFailure = $null
     try {
         $url = if ($VerifyHostname) { 'https://one.one.one.one/cdn-cgi/trace' } else { 'https://1.1.1.1/cdn-cgi/trace' }
         $timeout = 10
@@ -747,12 +914,14 @@ function Get-ClaudeGuardProxyIPv4Evidence {
         $asn = ConvertFrom-TeamCymruAsn $answer $query $phase
         & $ReportCheck "通过 · 查到出口 ASN $asn。"
         return @{ ProxyPublicIPv4 = $address.ToString(); ASN = $asn; Country = $countries[0].Substring(4) }
-    } finally { $lease.Dispose() }
+    } catch { $probeFailure=$_; throw }
+    finally { Close-StrictProbeLease $lease $probeFailure }
 }
 
 function Assert-StrictMihomoRoute([string]$ProbePath, [guid]$ProbePolicy, [string]$Node, [scriptblock]$ReadMihomo) {
     $lease = [ClaudeGuardWfpPaths]::OpenProxyLease($ProbePolicy, [string[]]@($ProbePath))
     $process = $null
+    $probeFailure = $null
     try {
         # Throttle the test response so the tunnel can be matched by its local source port.
         $arguments = '--disable --silent --max-time 8 --noproxy never-bypass.invalid --proxy http://127.0.0.1:17897 --proto =https --limit-rate 24 --output NUL https://1.1.1.1/cdn-cgi/trace'
@@ -780,13 +949,14 @@ function Assert-StrictMihomoRoute([string]$ProbePath, [guid]$ProbePolicy, [strin
             Start-Sleep -Milliseconds 100
         }
         throw 'The dedicated proxy route could not be verified.'
-    } finally {
+    } catch { $probeFailure=$_; throw }
+    finally {
         try {
             if ($process) {
                 if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }
                 $process.Dispose()
             }
-        } finally { $lease.Dispose() }
+        } finally { Close-StrictProbeLease $lease $probeFailure }
     }
 }
 

@@ -25,34 +25,41 @@ public static class ClaudeGuardWfpPaths
         new Guid("4a72393b-319f-44bc-84c3-ba54dcb3b6b4")
     };
 
-    // SafeHandle.Dispose alone does not report the native close result.
-    private sealed class LeaseHandle : SafeHandleZeroOrMinusOneIsInvalid
+    private sealed class EngineHandle : SafeHandleZeroOrMinusOneIsInvalid
     {
-        internal uint? Result;
-        internal LeaseHandle(IntPtr value) : base(true) { SetHandle(value); }
+        internal uint? CloseStatus;
+        internal EngineHandle(IntPtr engine) : base(true) { SetHandle(engine); }
+
         protected override bool ReleaseHandle()
         {
-            try { Result = FwpmEngineClose0(handle); return Result == 0; }
-            catch { return false; }
+            // SafeHandle does not surface a false return to Dispose. Never throw on finalization.
+            try { CloseStatus = FwpmEngineClose0(handle); return CloseStatus == 0; }
+            catch (Exception) { return false; }
         }
     }
 
     public sealed class ProxyLease : IDisposable
     {
-        private readonly LeaseHandle owner;
-        internal ProxyLease(IntPtr engine) { owner = new LeaseHandle(engine); }
-        public bool IsClosed { get { return owner.IsClosed; } }
-        public bool IsInvalid { get { return owner.IsInvalid; } }
+        private readonly EngineHandle engine;
+        internal ProxyLease(IntPtr value) { engine = new EngineHandle(value); }
+        public bool IsClosed { get { return engine.IsClosed; } }
+        public bool IsInvalid { get { return engine.IsInvalid; } }
 
         public void Dispose()
         {
-            lock (owner)
+            // Serialize callers and replay the original outcome without retrying a raw handle.
+            lock (engine)
             {
-                owner.Dispose();
-                if (!owner.Result.HasValue)
+                engine.Dispose();
+                if (!engine.CloseStatus.HasValue)
                     throw new InvalidOperationException("WFP lease release unconfirmed.");
-                if (owner.Result.Value != 0)
-                    throw new InvalidOperationException("WFP lease close failed: " + owner.Result.Value);
+                uint status = engine.CloseStatus.Value;
+                if (status != 0)
+                {
+                    var failure = new InvalidOperationException("WFP lease release failed: 0x" + status.ToString("X8"));
+                    failure.Data["WfpCloseStatus"] = status;
+                    throw failure;
+                }
             }
         }
     }

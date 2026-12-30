@@ -30,6 +30,9 @@ function Show-GuardExit([string]$Message, [string]$Stage) {
         'permitted Claude to connect outside loopback' {
             'Windows 放行了 Claude 通往本机以外的连接。'; '先不要重启 Claude，请检查防直连规则和本次连接记录。'; break
         }
+        'WFP lease release|Guard supervisor release unconfirmed' {
+            '临时联网许可撤销未确认。'; '请暂停使用，保留锁定状态并核查监督进程和许可记录。'; break
+        }
         'Guard supervisor|GuardWatch' {
             '独立监督进程未通过验证、已退出或未及时应答。'; '请核对保护日志。如更新后反复出现，请先回退程序版本，保留原锁定状态。'; break
         }
@@ -255,8 +258,9 @@ function Import-GuardSupervisorLog([string]$Directory, [string]$Session) {
         if ([IO.File]::GetAttributes($archive) -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected archive link.' }
         $details = @{ SupervisorId = $watchId; ModifiedUtc = $file.LastWriteTimeUtc.ToString('o'); Bytes = $file.Length }
         # Retain the original file. Never relay arbitrary log text into the UI.
-        if ($file.Length -le 1024 -and [IO.File]::ReadAllText($file.FullName) -match '^([0-9T:.Z-]+) supervision lost; verify lockdown$') {
+        if ($file.Length -le 1024 -and [IO.File]::ReadAllText($file.FullName) -match '^([0-9T:.Z-]+) supervision lost; verify lockdown(?: close=([0-9A-F]{8}|unknown))?$') {
             $details.LostUtc = $Matches[1]
+            if ($Matches[2]) { $details.WfpCloseStatus = $Matches[2] }
         }
         Write-GuardEvidence $Directory $Session 'SupervisorInterrupted' $details -RequireWrite
         [IO.File]::Move($file.FullName, (Join-Path $archive $file.Name))
@@ -264,35 +268,55 @@ function Import-GuardSupervisorLog([string]$Directory, [string]$Session) {
     }
 }
 
-function Resolve-GuardInterruptedSession([string]$Directory,[string]$IsolationDirectory) {
+# Called only while the elevated caller owns strict-session.lock. Cover legacy
+# Ready + session.json and interruption between proxy creation and preflight.
+function Read-GuardOwnedState([string]$Directory,[string]$IsolationDirectory) {
+    $module = Get-Module ClaudeGuardStrict
+    if (!$module) { throw 'Strict state module missing.' }
+    & $module {
+        param($dir,$iso)
+        $record = Read-StrictState $dir
+        $stale = $false
+        if ($record.Status -ceq 'Ready') {
+            try {
+                $null = [IO.File]::GetAttributes((Join-Path $iso 'session.json'))
+                $stale = $true
+            } catch [IO.FileNotFoundException] { } # Only a missing file means no residue.
+        }
+        if ($record.Status -ceq 'Monitoring' -or $stale) {
+            Write-StrictState $dir 'LOCKDOWN' $record.Baseline
+            $reason = if ($stale) { 'ResidualProxyConfig' } else { 'InterruptedSession' }
+            Write-StrictEvent $dir $reason $record.Baseline $null @{ Status='LOCKDOWN' }
+            $record.Status = 'LOCKDOWN'
+        }
+        $record
+    } $Directory $IsolationDirectory
+}
+
+function Resolve-GuardInterruptedSession([string]$Directory,[string]$IsolationDirectory,[IO.FileStream]$SessionLock) {
     # Only the elevated recovery path may change the marker. A live owner denies this open.
-    $exclusive = [IO.File]::Open((Join-Path $Directory 'strict-session.lock'),'OpenOrCreate','ReadWrite','None')
+    $path = Join-Path $Directory 'strict-session.lock'
+    $exclusive = $SessionLock
+    if (!$exclusive) { $exclusive = [IO.File]::Open($path,'OpenOrCreate','ReadWrite','None') }
+    elseif (!$exclusive.CanWrite -or $exclusive.Name -ine [IO.Path]::GetFullPath($path)) { throw 'Invalid recovery lock.' }
     try {
-        $module = Get-Module ClaudeGuardStrict
-        if (!$module) { throw 'Strict state module missing.' }
-        $current = & $module {
-            param($dir)
-            $record = Read-StrictState $dir
-            if ($record.Status -ceq 'Monitoring') {
-                Write-StrictState $dir 'LOCKDOWN' $record.Baseline
-                Write-StrictEvent $dir 'InterruptedSession' $record.Baseline $null @{ Status='LOCKDOWN' }
-                $record.Status = 'LOCKDOWN'
-            }
-            $record
-        } $Directory
+        $current = Read-GuardOwnedState $Directory $IsolationDirectory
         if ($exclusive.Length) { $current.Status='LOCKDOWN' }
         Import-GuardSupervisorLog $Directory ([guid]::NewGuid().ToString('N'))
         if ($current.Status -ceq 'LOCKDOWN') {
             if (Get-Process Claude,MihomoStrict,ProbeCurl -ErrorAction SilentlyContinue) { throw 'Close Claude and the previous protection session before recovery.' }
             $stale = Join-Path $IsolationDirectory 'session.json'
-            if ([IO.File]::Exists($stale)) {
-                if ([IO.File]::GetAttributes($stale) -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected isolated proxy link.' }
+            $attributes = $null
+            try { $attributes = [IO.File]::GetAttributes($stale) }
+            catch [IO.FileNotFoundException] { }
+            if ($null -ne $attributes) {
+                if ($attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) { throw 'Unexpected isolated proxy link or directory.' }
                 # Keep sensitive material inside the admin-only directory.
                 [IO.File]::Move($stale,(Join-Path $IsolationDirectory ('interrupted-'+[guid]::NewGuid().ToString('N')+'.json')))
             }
         }
         $current
-    } finally { $exclusive.Dispose() }
+    } finally { if (!$SessionLock) { $exclusive.Dispose() } }
 }
 
 function Get-GuardDescendantSnapshot($Snapshot, $Roots) {
@@ -359,6 +383,12 @@ function Get-GuardStartupState([string]$Directory) {
     try {
         $record=Get-Content -LiteralPath (Join-Path $Directory 'strict-state.json') -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
         if ($record.Version -ne 1 -or $record.Status -cnotin 'Ready','Monitoring','LOCKDOWN') {throw 'Invalid strict state.'}
+        if ($record.Status -ceq 'Ready' -and $record.PSObject.Properties['UnlockReceipt']) {
+            $strictModule=Import-Module (Join-Path $PSScriptRoot 'ClaudeGuardStrict.psm1') -Scope Local -PassThru -ErrorAction Stop
+            if (!(& $strictModule {param($d,$r) Test-StrictUnlockReceipt $d $r} $Directory $record.UnlockReceipt)) {
+                $record.Status='LOCKDOWN'
+            }
+        }
         if ($probeLock -and $probeLock.Length -gt 1) {throw 'Unknown lock marker.'}
         if ($probeLock -and $probeLock.Length -and $record.Status -ceq 'Ready') { $record.Status='LOCKDOWN' }
         $record
@@ -597,20 +627,43 @@ function Stop-GuardForwarding($Isolation, $Shutdown, $Stats) {
     if ($Shutdown.LeaseReleasedUtc) { $Stats.ReleaseAt = [DateTimeOffset]$Shutdown.LeaseReleasedUtc }
     # Use only the original process object. Leave DNS trace and output drain to final cleanup.
     $process = $Isolation.Process
-    $errors = @()
-    try { if (!$process.HasExited) { $process.Kill() } }
-    catch { $errors += 'Proxy termination failed.' }
-    try { $Isolation.Lease.Dispose() }
-    catch { $errors += 'Isolated proxy lease release unconfirmed.' }
+    # Always revoke before waiting. Preserve each first failure across the lockdown retry.
+    $firstFailure = $null
     try {
-        if (!$process.WaitForExit(1000)) { throw 'Timeout' }
+        if (!$process.HasExited) { $process.Kill() }
+    } catch {
+        $firstFailure = $_
+        if (!$Shutdown.ProxyKillError) { $Shutdown.ProxyKillError = $_.Exception.Message }
+    } finally {
+        try { $Isolation.Lease.Dispose() }
+        catch {
+            if (!$firstFailure) { $firstFailure = $_ }
+            if (!$Shutdown.IngressReleaseError) { $Shutdown.IngressReleaseError = $_.Exception.Message }
+        }
+    }
+    try {
+        if (!$process.WaitForExit(1000)) { throw 'Isolated proxy shutdown unconfirmed.' }
         $Shutdown.ProxyStoppedUtc = [DateTimeOffset]::UtcNow.ToString('o')
         $Stats.ProxyStopped = $true
-    } catch { $errors += 'Isolated proxy shutdown unconfirmed.' }
-    if ($errors.Count) {
-        $Shutdown.ProxyStopError = $errors -join ' '
-        throw $Shutdown.ProxyStopError
+    } catch {
+        if (!$firstFailure) { $firstFailure = $_ }
+        if (!$Shutdown.ProxyWaitError) { $Shutdown.ProxyWaitError = $_.Exception.Message }
     }
+    if ($firstFailure) { throw $firstFailure }
+}
+
+function Complete-GuardBrokerAudit($StateDirectory, $PendingAudit, $PathLock, $AuditArguments, $Outcome, $RecordEvidence) {
+    $auditCursor=$AuditArguments.Cursor
+    $checkTail = {
+        if ($Outcome -ne 'Completed' -or !$auditCursor.Closing) { throw 'Critical audit cleanup failed.' }
+        if (!(Test-GuardAuditAtEnd $auditCursor)) { Save-GuardConnectionAudit @AuditArguments -Enforce }
+        Assert-GuardConnectionAudit $auditCursor
+        if ($auditCursor.StrictAudit -and !$auditCursor.Committed) { throw 'Critical audit never committed.' }
+    }
+    & (Get-Module ClaudeGuardStrict) {
+        param($directory,$pending,$handle,$check,$record)
+        Complete-StrictPendingAudit $directory $pending $handle $check $record
+    } $StateDirectory $PendingAudit $PathLock $checkTail $RecordEvidence
 }
 
 function Receive-GuardAudit($Audit, [scriptblock]$ReportWarning, [switch]$Wait) {
@@ -741,10 +794,18 @@ if ($Broker) {
     $proxyId = $null
     $codeLocks = @()
     $outcome = 'Failed'
+    $pendingAudit = @{}
     $pathLock = $null
+    $formalLock = $null
     try {
     try {
         if ($PSScriptRoot -ine $script:StrictDirectory) { throw 'Use the provisioned strict WFP broker.' }
+        # Both modes own Isolated04. Match the updater's State -> TrialState order.
+        if ($Trial) {
+            $formalDirectory = Join-Path $script:StrictDirectory 'State'
+            $formalLock = [IO.File]::Open((Join-Path $formalDirectory 'strict-session.lock'),'OpenOrCreate','ReadWrite','None')
+            if ($formalLock.Length) { throw 'Formal session requires manual recovery.' }
+        }
         $state = Join-Path $script:StrictDirectory $(if ($Trial) { 'TrialState' } else { 'State' })
         $pathLock = [IO.File]::Open((Join-Path $state 'strict-session.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
         if ($pathLock.Length) { throw 'LOCKDOWN requires manual confirmation.' }
@@ -782,9 +843,12 @@ if ($Broker) {
         }
         & $reportCheck '正在检查 Claude 安装包和受保护的程序路径。'
         Import-Module (Join-Path $script:StrictDirectory 'ClaudeGuardStrict.psm1') -Force
+        if ($Trial -and (Read-GuardOwnedState $formalDirectory (Join-Path $script:StrictDirectory 'Isolated04')).Status -cne 'Ready') {
+            throw 'Trial requires an idle Ready formal session.'
+        }
         Initialize-GuardSupervisor
         if (Get-Process Claude -ErrorAction SilentlyContinue) { throw 'Claude is already running.' }
-        $status = & (Get-Module ClaudeGuardStrict) { param($dir) (Read-StrictState $dir).Status } $state
+        $status = (Read-GuardOwnedState $state (Join-Path $script:StrictDirectory 'Isolated04')).Status
         if ($status -cne 'Ready') { throw 'LOCKDOWN or interrupted session requires manual confirmation.' }
         $scan = Sync-GuardCurrentPaths $script:StrictDirectory -Trial:$Trial
         Assert-GuardPathScan $scan
@@ -847,7 +911,7 @@ if ($Broker) {
             if (!$Trial) { $auditCursor.Fatal='Initialization'; throw 'Critical audit initialization failed.' }
         }
         Write-GuardEvidence $state $sessionId 'SessionStarted' @{
-            GuardVersion = '2.6.0-rc.7'; Package = $packages[0].PackageFullName; Paths = $paths; BrokerPID = $PID
+            GuardVersion = '2.6.0-rc.8'; Package = $packages[0].PackageFullName; Paths = $paths; BrokerPID = $PID
             BrokerSHA256 = (Get-FileHash -LiteralPath $PSCommandPath).Hash
             ControllerPID = $ControllerId; ControllerStart = $ControllerStart; SecurityRecordId = $auditCursor.RecordId
         }
@@ -958,10 +1022,14 @@ if ($Broker) {
             if ($type -eq 'Lockdown') {
                 $script:GuardStats.Locked=$true
                 $statusText = if ($data.StateError) { '未能确认锁定状态' } else { '已进入保护锁定' }
-                if ($data.Lease -eq 'Released') { $statusText += '，临时联网许可已撤销' }
+                if ($data.IngressReleaseError) { $statusText += '，独立代理入口许可撤销未确认' }
+                elseif ($data.Lease -eq 'Released') { $statusText += '，临时联网许可已撤销' }
                 elseif ($data.Lease -ne 'NotAcquired') { $statusText += '，未能确认联网许可已撤销' }
+                if ($data.ProxyKillError) { $statusText += '，独立代理停止请求失败' }
+                if ($data.ProxyStoppedUtc) { $statusText += '，已确认独立代理退出' }
+                elseif ($data.ProxyWaitError) { $statusText += '，独立代理退出未确认' }
                 if ($data.Processes -eq 'Stopped') { $statusText += '，Claude 已停止' }
-                elseif ($data.Processes -ne 'NotStarted') { $statusText += '，未能确认 Claude 已停止' }
+                elseif ($data.Processes -notin 'NotStarted','AlreadyExited') { $statusText += '，未能确认 Claude 已停止' }
                 if ($data.EventError) { $statusText += '，事件日志写入失败' }
                 if ($data.MarkerError) { $statusText += '，备用锁定标记也未写入，请暂停使用并检查存储' }
                 & $reportCheck ($statusText + '。')
@@ -987,7 +1055,7 @@ if ($Broker) {
             Write-GuardEvidence $state $sessionId $type $data -Snapshot
             if ($type -in 'BeforePreflight','LeaseAcquired') { Save-GuardConnectionAudit @auditArguments }
         }
-        Invoke-ClaudeGuardStrictSession -StateDirectory $state -SessionLock $pathLock -RecordEvidence $recordEvidence -Observe $observe -AcquireProxyLease {
+        Invoke-ClaudeGuardStrictSession -StateDirectory $state -SessionLock $pathLock -PendingAudit $pendingAudit -RecordEvidence $recordEvidence -Observe $observe -AcquireProxyLease {
             & $reportCheck '通过 · 当前出口符合已批准的基准。'
             & $reportCheck '正在建立 Windows 过滤平台（WFP）的临时代理许可。'
             if ($parent.HasExited -or !$pipe.IsConnected) { throw 'Controller exited before temporary proxy permission.' }
@@ -1120,7 +1188,6 @@ if ($Broker) {
             if ($failures.Count) { throw ('Incomplete protected process cleanup: ' + ($failures -join ', ')) }
         }
         $outcome = 'Completed'
-        exit 0
     } catch {
         $denial = 'DENIED: ' + ($_.Exception.Message -replace '[\r\n]+', ' ')
         if ($writer -and !$app.Process) { try { $writer.WriteLine($denial) } catch {} }
@@ -1144,6 +1211,7 @@ if ($Broker) {
                             $_.Exception.GetBaseException() -is [OperationCanceledException]) {
                             Write-GuardEvidence $state $sessionId 'ObservationCancelled' @{ Phase='Shutdown' }
                         } else {
+                            $outcome = 'CleanupFailed'
                             Write-GuardEvidence $state $sessionId 'ObservationCleanupFailed' @{ Error = $_.Exception.Message }
                         }
                     } finally {
@@ -1164,7 +1232,10 @@ if ($Broker) {
             foreach ($handle in $codeLocks) { $handle.Dispose() }
             if ($audit) {
                 try { Receive-GuardAudit $audit $auditWarning -Wait }
-                catch { Write-GuardEvidence $state $sessionId 'AuditReadFailed' @{ Phase = 'Finish'; Error = $_.Exception.Message } }
+                catch {
+                    if ($pendingAudit.Baseline) { $auditCursor.Fatal='WorkerFinish' }
+                    Write-GuardEvidence $state $sessionId 'AuditReadFailed' @{ Phase = 'Finish'; Error = $_.Exception.Message }
+                }
                 finally { $audit.Worker.Dispose() }
             }
             if ($sessionId) {
@@ -1173,7 +1244,15 @@ if ($Broker) {
                 $canObserve = $outcome -eq 'Completed' -and $script:GuardStats.ReleaseConfirmed -and !$script:GuardStats.Locked
                 if ($app.Process) { & $reportCheck "联网许可状态 $($script:GuardStats.Lease)，正在整理进程审计。" }
                 Save-GuardProcessAudit $state $sessionId $processTrace $packages[0].PackageFullName $proxyId -AfterRelease:$canObserve
-                if ($outcome -ne 'Completed' -or !(Test-GuardAuditAtEnd $auditCursor)) {
+                if ($pendingAudit.Baseline) {
+                    try {
+                        Complete-GuardBrokerAudit $state $pendingAudit $pathLock $auditArguments $outcome $recordEvidence
+                    } catch {
+                        $outcome='Failed'
+                        $denial='DENIED: ' + ($_.Exception.Message -replace '[\r\n]+',' ')
+                    }
+                } else {
+                    # Already failed. Preserve the original denial even if evidence is incomplete.
                     Save-GuardConnectionAudit @auditArguments
                 }
                 Write-GuardEvidence $state $sessionId 'SessionEnded' @{ Outcome = $outcome; SecurityRecordId = $auditCursor.RecordId }
@@ -1203,5 +1282,10 @@ if ($Broker) {
             if ($app.Process) { $app.Process.Dispose() }
         }
     }
-    } finally { if ($pathLock) { $pathLock.Dispose() } }
+    } finally {
+        try { if ($pathLock) { $pathLock.Dispose() } }
+        finally { if ($formalLock) { $formalLock.Dispose() } }
+    }
+    if ($outcome -ne 'Completed') { exit 1 }
+    exit 0
 }

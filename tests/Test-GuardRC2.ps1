@@ -59,13 +59,18 @@ try {
         StartClaude={};StopClaude={};TestRunning={$false}
         RecordEvidence={param($kind,$data) if ($kind -eq 'Lockdown') {$seen.Result=$data}}
     }
-    $reader=[IO.File]::Open("$dir\strict-state.json",'Open','Read','Read')
+    # Hold the state file only after the preflight marker has been committed.
+    $params.Observe={
+        $seen.Reader=[IO.File]::Open("$dir\strict-state.json",'Open','Read','Read')
+        throw 'synthetic preflight failure'
+    }
     $blocked=[IO.File]::Open("$dir\strict-events.jsonl",'Open','Read','None')
     try {
         Invoke-ClaudeGuardStrictSession @params
         throw 'Unexpected success'
     } catch {if ($_.Exception.Message -ne 'synthetic preflight failure') {throw}}
-    finally {$reader.Dispose();$blocked.Dispose()}
+    finally {if($seen.Reader){$seen.Reader.Dispose()};$blocked.Dispose()}
+    $params.Observe={throw 'synthetic preflight failure'}
     if (!$seen.Result.StateError -or !$seen.Result.EventError -or $seen.Result.MarkerError) {throw 'Lockdown callback incomplete'}
     try {Invoke-ClaudeGuardStrictSession @params;throw 'Stale Ready accepted'}
     catch {if ($_.Exception.Message -notmatch 'LOCKDOWN') {throw}}

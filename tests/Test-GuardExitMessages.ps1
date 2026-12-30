@@ -1,6 +1,8 @@
 ﻿$ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\skill\Start-ClaudeGuardStrictBroker.ps1')
 $cases = @{
+    'WFP lease release failed: 0x00000005' = '临时联网许可撤销未确认'
+    'Guard supervisor release unconfirmed.' = '临时联网许可撤销未确认'
     '上一轮保护仍在收尾，请稍候再启动。' = '上一轮保护仍在收尾'
     '没有权限读取保护会话锁，请检查安装目录权限。' = '没有权限读取保护会话锁'
     '保护会话锁读取失败，系统错误码 3。' = '保护会话锁读取失败'

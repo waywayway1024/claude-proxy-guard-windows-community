@@ -1,4 +1,4 @@
-param([ValidateRange(1,50000)][int]$Pairs=32000)
+﻿param([ValidateRange(1,50000)][int]$Pairs=32000)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot\..\skill\ClaudeGuardEvidence.ps1"
 $script:GuardStats=New-GuardSummary '' 0
@@ -13,13 +13,18 @@ public class SyntheticProcessRow {
         return "<Event><EventData><Data Name=\"ProcessID\">"+Number+"</Data><Data Name=\"ParentProcessID\">0</Data><Data Name=\"ImageName\">C:\\test\\claude.exe</Data><Data Name=\"PackageFullName\">fixture</Data><Data Name=\"CreateTime\">2026-12-20T03:00:00Z</Data></EventData></Event>";
     }
 }
-"@
-    function Get-WinEvent($Path,[switch]$Oldest,$FilterXPath,$ErrorAction){
-        for($i=1;$i -le $Pairs;$i++){
-            [SyntheticProcessRow]@{Id=1;Number=$i}
-            [SyntheticProcessRow]@{Id=2;Number=$i}
-        }
+public sealed class SyntheticReader : System.IDisposable {
+    int offset, count;
+    public SyntheticReader(int pairs) { count=2*pairs; }
+    public SyntheticProcessRow ReadEvent() {
+        if (offset==count) return null;
+        int n=offset++;
+        return new SyntheticProcessRow { Id=1+n%2, Number=n/2+1 };
     }
+    public void Dispose() {}
+}
+"@
+    function New-GuardProcessReader($Path) { [SyntheticReader]::new($Pairs) }
     $trace=@{Tool={ $global:LASTEXITCODE=0 };Name='fixture';Path="$dir\fixture.etl"}
     Save-GuardProcessAudit $dir 'fixture' $trace 'fixture' 0
     $summary=$GuardStats.ProcessCounts

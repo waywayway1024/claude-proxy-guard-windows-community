@@ -107,7 +107,13 @@ function Test-ProcessClosing([bool]$Released) {
     function Write-GuardEvidence($Directory,$Session,$Type,$Data) {
         $buffer.Add(@{Type=$Type; Data=$Data})
     }
-    function Get-WinEvent($Path,[switch]$Oldest,$FilterXPath,$ErrorAction) {
+    function New-GuardProcessReader($Path) {
+        $mock=[pscustomobject]@{Items=@(Get-FixtureEvents); Index=0}
+        $mock | Add-Member ScriptMethod ReadEvent { if ($this.Index -lt $this.Items.Count) { $this.Items[$this.Index++] } }
+        $mock | Add-Member ScriptMethod Dispose {}
+        $mock
+    }
+    function Get-FixtureEvents {
         foreach ($idValue in 1,2,3) {
             $event=[pscustomobject]@{Id=1;TimeCreated=$time;Number=$idValue}
             $event | Add-Member ScriptMethod ToXml {

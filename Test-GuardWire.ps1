@@ -1,6 +1,6 @@
 ﻿#Requires -RunAsAdministrator
-param([switch]$Update, [switch]$Existing)
-if ($Existing -and $Update) { throw 'Cannot update an active session.' }
+[CmdletBinding()]
+param([switch]$Existing)
 # One short acceptance run, never part of routine monitoring.
 $ErrorActionPreference = 'Stop'
 $guard = Join-Path $env:ProgramFiles 'ClaudeProxyGuardCommunity\Strict'
@@ -21,12 +21,6 @@ function Publish-Check {
 }
 try {
     Publish-Check
-    if ($Update) {
-        $before = Get-Date
-        & (Join-Path $PSScriptRoot 'Test-AndUpdateStrict.ps1')
-        $updateLog = Join-Path $guard 'last-update.log'
-        if ((Get-Item $updateLog).LastWriteTime -lt $before -or (Get-Content $updateLog -Tail 1) -notlike 'PASS: Strict tests*') { throw 'Installation failed.' }
-    }
     . (Join-Path $guard 'ClaudeGuardMihomo.ps1')
     $state = Get-Content (Join-Path $guard 'State\strict-state.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($Existing) {

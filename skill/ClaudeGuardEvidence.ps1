@@ -57,7 +57,7 @@ function Get-GuardResourceSample($Cursor) {
 function New-GuardSummary($Ingress, $Port) {
     [hashtable]::Synchronized(@{
         Start = [DateTimeOffset]::Now; Ingress = [string]$Ingress; Port = [int]$Port
-        IdentityErrors=@{}; ExitCandidates=@{}; MatchedExits=@{}; TimeOnlyExits=0; CandidateCount=0; NearbyExits=0; SkippedCandidates=0
+        SnapshotMatches=0; SnapshotMultiple=0; SnapshotStarts=@{}; IdentityApis=@{}; IdentityOmitted=0; UnknownBirths=@{}; AmbiguousExits=0; IdentityErrors=@{}; ExitCandidates=@{}; MatchedExits=@{}; TimeOnlyExits=0; CandidateCount=0; NearbyExits=0; SkippedCandidates=0
         DialReasons=@{}; PendingDials=@{}; LaterForwarded=0; MaxFollowupMs=0; SkippedDials=0
         StageTotals=@{}; ResourcesByRole=@{}
         IdentityBatches=0; IdentityReasons=@{}; RetrySuccess=0; DialFailed=0; ProbeMs=0
@@ -100,8 +100,23 @@ function Update-GuardDialSummary($Stats, $Data) {
 
 # The ETW stream is available at shutdown. PID/time proximity is diagnostic only.
 function Add-GuardIdentityExample($Stats, $Data, [datetime]$Observed=[datetime]::UtcNow) {
-    $sample=$Data.Examples.'Descendant/Path'
+    $Stats.IdentityOmitted += [int]$Data.Omitted
+    if ($Data.Samples) {
+        foreach ($entry in $Data.Samples) { Add-GuardIdentitySample $Stats $entry $Observed }
+    } elseif ($Data.Examples) {
+        # Older evidence stored a single example per reason.
+        $reasons=if ($Data.Examples -is [Collections.IDictionary]) { $Data.Examples.Keys }
+            else { $Data.Examples.PSObject.Properties.Name }
+        foreach ($reason in $reasons) {
+            if ($reason) { Add-GuardIdentitySample $Stats $Data.Examples.$reason $Observed }
+        }
+    }
+}
+
+function Add-GuardIdentitySample($Stats, $sample, [datetime]$Observed) {
     if (!$sample -or !$sample.PID) { return }
+    $api=if ($sample.Api) { $sample.Api } else { 'Unknown' }
+    $Stats.IdentityApis[$api]++
     $Stats.IdentityErrors[[string]$sample.ErrorCode]++
     if ($sample.ErrorCode -ne 87) { return }
     if ($Stats.CandidateCount -ge 2048) { $Stats.SkippedCandidates++; return }
@@ -112,17 +127,83 @@ function Add-GuardIdentityExample($Stats, $Data, [datetime]$Observed=[datetime]:
     # Legacy Windows PowerShell JSON can shift DateTime.MinValue by the UTC offset.
     # A year-one timestamp cannot represent a Windows process creation time.
     $created=$sample.Created
+    # Windows PowerShell 5.1 serialized some absent birth timestamps as {}.
+    # Only an empty object is unknown. Never turn a malformed populated identity into a time match.
+    if (($created -is [pscustomobject] -and !@($created.PSObject.Properties).Count) -or
+        ($created -is [Collections.IDictionary] -and !$created.Count)) { $created=$null }
     if (($created -is [datetime] -and $created.Year -eq 1) -or
         ($created -is [string] -and $created -match '^0001-01-01(?:T| )')) { $created=$null }
-    $Stats.ExitCandidates[$key].Add(@{At=$Observed.ToUniversalTime(); Created=$created; Cim=$sample.Cim})
+    $observedAt=[datetimeoffset]::MinValue
+    if ($sample.ObservedUtc -and [datetimeoffset]::TryParse($sample.ObservedUtc,[ref]$observedAt)) {
+        $Observed=$observedAt.UtcDateTime
+    }
+    $candidate=@{At=$Observed.ToUniversalTime(); Created=$created; Cim=$sample.Cim}
+    # Snapshot correlation is diagnostic only. Never supply a missing identity to policy.
+    if (!$created -and $sample.Api -eq 'OpenProcess' -and $sample.ParentPID -and $sample.SnapshotUtc) {
+        $snapshot=[datetimeoffset]::MinValue
+        if ($sample.SnapshotUtc -is [datetime]) { $snapshot=[datetimeoffset]$sample.SnapshotUtc }
+        elseif (![datetimeoffset]::TryParse([string]$sample.SnapshotUtc,[ref]$snapshot)) { $snapshot=[datetimeoffset]::MinValue }
+        # Older logs only have the later sample time. Reject inverted or malformed intervals.
+        $until=$candidate.At
+        if ($null -ne $sample.LookupFailedUtc) {
+            $failed=[datetimeoffset]::MinValue
+            if ($sample.LookupFailedUtc -is [datetime]) { $failed=[datetimeoffset]$sample.LookupFailedUtc }
+            elseif (![datetimeoffset]::TryParse([string]$sample.LookupFailedUtc,[ref]$failed)) { $failed=[datetimeoffset]::MinValue }
+            $until=$failed.UtcDateTime
+        }
+        if ($snapshot.Year -gt 1 -and $snapshot.UtcDateTime -le $until -and $until -le $candidate.At) {
+            $candidate.Until=$until
+            $candidate.Snapshot=$snapshot.UtcDateTime
+            $candidate.Parent=[string]$sample.ParentPID
+        }
+    }
+    $Stats.ExitCandidates[$key].Add($candidate)
+    if (!$created) {
+        if (!$Stats.UnknownBirths[$key]) { $Stats.UnknownBirths[$key]=[Collections.Generic.List[object]]::new() }
+        $Stats.UnknownBirths[$key].Add($candidate)
+    }
     $Stats.CandidateCount++
+}
+
+function Add-GuardSnapshotStart($Stats,$IdText,$Parent,$Created) {
+    if (!$Stats.UnknownBirths.ContainsKey($IdText)) { return }
+    # One latest start per candidate PID. An intervening start invalidates the old lineage.
+    $Stats.SnapshotStarts[$IdText]=@{Parent=[string]$Parent; Created=[string]$Created}
 }
 
 function Compare-GuardExitTime($Stats, $Fields, [datetime]$At) {
     $key=[string]$Fields.ProcessID
     $list=$Stats.ExitCandidates[$key]
-    if (!$list) { return }
+    $unknown=$Stats.UnknownBirths[$key]
+    if (!$list -and !$unknown) { return }
     $stamp=$At.ToUniversalTime()
+    $start=$Stats.SnapshotStarts[$key]
+    $birth=[datetimeoffset]::MinValue
+    $paired=$start -and $start.Created -and $start.Created -ceq [string]$Fields.CreateTime -and
+        [datetimeoffset]::TryParse($start.Created,[ref]$birth) -and $birth.Year -gt 1
+    if ($paired) { $Stats.SnapshotStarts.Remove($key) }
+    # Keep checking time-only candidates after a first nearby exit. PID reuse is not proof of identity.
+    foreach ($candidate in $unknown) {
+        $age=($candidate.At-$stamp).TotalSeconds
+        if ($age -lt 0 -or $age -gt 10) { continue }
+        if ($paired -and $candidate.Snapshot -and $candidate.Parent -ceq $start.Parent -and
+            $birth.UtcDateTime -le $candidate.Snapshot -and $candidate.Snapshot -le $stamp -and $stamp -le $candidate.Until) {
+            if (!$candidate.SpanExit) {
+                $candidate.SpanExit=$stamp
+                $Stats.SnapshotMatches++
+            } elseif ($candidate.SpanExit -ne $stamp -and !$candidate.SpanMultiple) {
+                $candidate.SpanMultiple=$true
+                $Stats.SnapshotMultiple++
+            }
+        }
+        if ($candidate.Ambiguous) { continue }
+        if (!$candidate.FirstExit) { $candidate.FirstExit=$stamp }
+        elseif ($candidate.FirstExit -ne $stamp) {
+            $candidate.Ambiguous=$true
+            $Stats.AmbiguousExits++
+        }
+    }
+    if (!$list) { return }
     $exitKey="$key|$($stamp.Ticks)"
     if ($Stats.MatchedExits.ContainsKey($exitKey)) { return }
     # Prefer a matching birth timestamp over a nearby PID with no timestamp.
@@ -168,6 +249,9 @@ function Update-GuardSummary($Stats, $Type, $Data) {
             $Stats.ProbeCodes = @([regex]::Matches([string]$Data.Error, 'curl exit (\d+)') | ForEach-Object { $_.Groups[1].Value })
             $Stats.Attempts = @([regex]::Matches([string]$Data.Error,'CONNECT=\d+ local-TCP=[\d.]+s TLS=[\d.]+s first-byte=[\d.]+s total=[\d.]+s') | ForEach-Object { $_.Value })
             $Stats.Interruption = switch -Regex ($Data.Error) {
+                'permitted Claude to connect outside loopback' { 'Windows 记录到 Claude 非回环连接放行'; break }
+                'WFP lease release|Guard supervisor release unconfirmed' { '临时联网许可撤销未确认'; break }
+                'Critical audit' { '关键连接审计未通过'; break }
                 'desktop process acknowledgement' { '桌面进程启动确认异常'; break }
                 'publisher verification' { 'Claude Code 发布者验证失败'; break }
                 'Claude Code installation changed' { 'Claude Code 路径变化，可能发生更新'; break }
@@ -176,10 +260,19 @@ function Update-GuardSummary($Stats, $Type, $Data) {
                 'exit-IP/country.*(curl exit 28|deadline|timed out)' { '出口 IP 与国家核验超时'; break }
                 default { '其他保护异常，详见退出记录' }
             }
+            if ($Data.Stage -eq 'FinalAudit') { $Stats.Stage='撤权后终审' }
             if ($Data.Error -match 'ASN|probe|TLS|DNS|HTTPS|BGP|Unexpected proxy peer') {
                 $Stats.ProbeIssues[(Get-GuardProbeCategory $Data.Error)]++
             }
-            if ($Data.Lease -eq 'Released') { $Stats.Lease = '已撤销' }
+            if ($Data.ProxyKillError) { $Stats.Gaps['独立代理停止请求失败']=1 }
+            if ($Data.ProxyWaitError) { $Stats.Gaps['独立代理退出检查曾失败']=1 }
+            if ($Data.ProxyStoppedUtc) { $Stats.ProxyStopped=$true }
+            if ($Data.IngressReleaseError) { $Stats.Gaps['未确认入口许可已撤销']=1 }
+            if ($Data.Lease -eq 'Unconfirmed' -or $Data.IngressReleaseError) {
+                $Stats.Lease = '撤销未确认'
+                $Stats.ReleaseConfirmed = $false
+            }
+            elseif ($Data.Lease -eq 'Released') { $Stats.Lease = '已撤销' }
             elseif ($Data.Lease -eq 'NotAcquired') { $Stats.Lease = '未取得' }
             if ($Data.Error -match 'Observed a Windows DNS lookup') { $Stats.Dns = '触发域名查询保护，是否外发待核实' }
             elseif ($Data.Error -match 'DNS') { $Stats.Dns = '检查异常' }
@@ -377,7 +470,7 @@ function Format-GuardSummary($Stats, $Outcome, $Node) {
     $reason = if ($Stats.Locked) { '触发保护锁定' } elseif ($Outcome -eq 'Completed') { '会话完成' } else { '保护检查未完成' }
     $codeText = if ($Stats.Code) { $Stats.Code } else { '未观察到' }
     $elapsed = [DateTimeOffset]::Now - $Stats.Start
-    "—— 本次网络安全报告 · v2.6.0-rc.7 · $($Stats.Start.ToString('MM-dd HH:mm')) 起，共 $([int]$elapsed.TotalSeconds) 秒 ——"
+    "—— 本次网络安全报告 · v2.6.0-rc.8 · $($Stats.Start.ToString('MM-dd HH:mm')) 起，共 $([int]$elapsed.TotalSeconds) 秒 ——"
     $level = Get-GuardReportLevel $Stats $Outcome
     "[$level] $reason · $verdict"
     if ($Stats.Interruption) { "中断原因  $($Stats.Interruption)" }
@@ -393,7 +486,8 @@ function Format-GuardSummary($Stats, $Outcome, $Node) {
         else { '安装路径变化尚需复核。请检查文件与签名，保持保护锁定。' }
     }
     if ($Stats.CandidateCount) {
-        "后代进程路径错误 87 样例 $($Stats.CandidateCount) 个，其中 $($Stats.NearbyExits) 个在此前 10 秒内有同 PID 退出记录（仅靠时间邻近 $($Stats.TimeOnlyExits) 个），未纳入比对 $($Stats.SkippedCandidates) 个。仅供诊断，仍保留缺口。"
+        "关联进程错误 87 样例 $($Stats.CandidateCount) 个，其中 $($Stats.NearbyExits) 个在此前 10 秒内有同 PID 退出记录（仅靠时间邻近 $($Stats.TimeOnlyExits) 个）。缺失创建时间且对应多个退出候选的样例 $($Stats.AmbiguousExits) 个，未纳入比对 $($Stats.SkippedCandidates) 个，另有超出每批样例上限 $($Stats.IdentityOmitted) 个。仅供诊断，仍保留缺口。"
+        "其中 $($Stats.SnapshotMatches) 个样例的父 PID 相符，且配对进程的生命周期覆盖快照时刻（多候选 $($Stats.SnapshotMultiple) 个）。仅作竞态线索，不确认身份。"
     }
     if ($Stats.DialFailed) {
         $counts=foreach ($kind in ($Stats.DialReasons.Keys | Sort-Object)) { "$kind=$($Stats.DialReasons[$kind])" }
@@ -433,6 +527,7 @@ function Format-GuardSummary($Stats, $Outcome, $Node) {
         $pc = $Stats.ProcessCounts
         "进程审计  启动 $($pc.Starts) 次，退出 $($pc.Stops) 次"
         if ($pc.ElapsedMs) { "进程审计收尾  $($pc.ElapsedMs) 毫秒，读取 $($pc.ReadMs) 毫秒，处理及写入 $($pc.ProcessMs) 毫秒，提交 $($pc.Commits) 批" }
+        if ($pc.ParsedEvents) { "进程事件 $($pc.ParsedEvents) 条，读取含初始化 $($pc.OpenMs) 毫秒，处理中解析 $($pc.ParseMs) 毫秒、批写 $($pc.WriteMs) 毫秒" }
         if ($pc.ObservedAfterRelease) { "撤权后额外观察 $($pc.ObservationMs) 毫秒，期间退出 $($pc.LateExits) 个" }
     }
     foreach ($label in ($Stats.Boundaries.Keys | Sort-Object)) { "进程复核  $label  $($Stats.Boundaries[$label]) 个" }
@@ -622,10 +717,25 @@ function Set-GuardIdentityGap($Cursor, $Row, $Role) {
     if (!$Cursor.IdentityDetails) { $Cursor.IdentityDetails=@{} }
     $reason = if (!$Row.ExecutablePath) { 'Path' } else { 'Created' }
     $key = "$Role/$reason"
-    $created=if ($Row.CreationDate -and $Row.CreationDate -ne [datetime]::MinValue) { $Row.CreationDate }
+    $created=$null
+    if ($Row.CreationDate -and $Row.CreationDate -ne [datetime]::MinValue) { $created=$Row.CreationDate }
     # Preserve sub-millisecond precision through Windows PowerShell JSON serialization.
     if ($created -is [datetime]) { $created=$created.ToUniversalTime().ToString('o') }
-    $Cursor.IdentityDetails[$key]=@{ PID=$Row.ProcessId; Created=$created; ErrorCode=$Row.IdentityError; Cim=[bool]$Row.Cim }
+    if (!$Cursor.IdentitySeen) {
+        $Cursor.IdentitySeen=@{}
+        $Cursor.IdentitySamples=[Collections.Generic.List[object]]::new()
+        $Cursor.IdentityOmitted=0
+    }
+    # The descendant walk may revisit a row several times in one snapshot.
+    $token="$key|$($Row.ProcessId)"
+    if ($Cursor.IdentitySeen[$token]) { return }
+    $Cursor.IdentitySeen[$token]=$true
+    $sample=@{ PID=$Row.ProcessId; ParentPID=$Row.ParentProcessId; Created=$created
+        ErrorCode=$Row.IdentityError; Cim=[bool]$Row.Cim; Api=$Row.IdentityApi; Reason=$key
+        SnapshotUtc=$Row.SnapshotUtc; LookupFailedUtc=$Row.LookupFailedUtc; ObservedUtc=[datetime]::UtcNow.ToString('o') }
+    if (!$Cursor.IdentityDetails[$key]) { $Cursor.IdentityDetails[$key]=$sample }
+    if ($Cursor.IdentitySamples.Count -lt 64) { $Cursor.IdentitySamples.Add($sample) }
+    else { $Cursor.IdentityOmitted++ }
 }
 
 function Get-GuardRelatedProcesses([string]$InstallPath, $Cursor) {
@@ -798,6 +908,9 @@ function Save-GuardConnectionAudit {
             $Cursor.PreviewError = $null
             $Cursor.IdentityGap = $false
             $Cursor.IdentityDetails = @{}
+            $Cursor.IdentitySeen=$null
+            $Cursor.IdentitySamples=$null
+            $Cursor.IdentityOmitted=0
             $related = Get-GuardRelatedProcesses $InstallPath $Cursor
             if ($Cursor.IdentityGap) { throw 'Related process identity unavailable.' }
             if ($null -ne $Cursor.PreviewError) { throw "Preview listener lookup failed ($($Cursor.PreviewError))." }
@@ -813,7 +926,7 @@ function Save-GuardConnectionAudit {
             if ($null -ne $Cursor.PreviewError) { $reasons += 'ListenerLookup' }
             if (!$reasons.Count) { $reasons = @('ProcessLookup') }
             Write-GuardEvidence $Directory $Session 'RelatedProcessAuditGap' @{
-                Error=$_.Exception.Message; Reasons=$reasons; Examples=$Cursor.IdentityDetails; ListenerError=$Cursor.PreviewError
+                Error=$_.Exception.Message; Reasons=$reasons; Examples=$Cursor.IdentityDetails; Samples=$Cursor.IdentitySamples; Omitted=$Cursor.IdentityOmitted; ListenerError=$Cursor.PreviewError
             }
             if (!$Cursor.IdentityNotices) { $Cursor.IdentityNotices=@{} }
             foreach ($reason in $reasons) {
@@ -1046,7 +1159,7 @@ function Send-GuardAuditNotices($Cursor, $issues, $ReportWarning) {
 function Assert-GuardConnectionAudit($Cursor) {
     $finding = $Cursor.DirectConnection
     if (!$finding) {
-        if ($Cursor.StrictAudit -and ($Cursor.Fatal -or (!$Cursor.Closing -and (Test-GuardAuditExpired $Cursor)))) {
+        if ($Cursor.StrictAudit -and ($Cursor.Fatal -or ($Cursor.Closing -and $Cursor.Failed) -or (!$Cursor.Closing -and (Test-GuardAuditExpired $Cursor)))) {
             throw "Critical audit unavailable or stale. $($Cursor.Fatal)"
         }
         return
@@ -1106,8 +1219,15 @@ public sealed class ClaudeGuardProxyAudit {
         process.BeginErrorReadLine();
     }
 
+    private int streamsEnded;
+    public bool WaitForStreams(int milliseconds) {
+        return System.Threading.SpinWait.SpinUntil(
+            () => System.Threading.Interlocked.CompareExchange(ref streamsEnded, 0, 0) == 2, milliseconds);
+    }
+
     private void Receive(object sender, DataReceivedEventArgs args) {
-        if (args.Data == null || !args.Data.Contains("[TCP]") || !args.Data.Contains(" --> ")) return;
+        if (args.Data == null) { System.Threading.Interlocked.Increment(ref streamsEnded); return; }
+        if (!args.Data.Contains("[TCP]") || !args.Data.Contains(" --> ")) return;
         var match = Route.Match(args.Data);
         lock (entries) {
             if (!match.Success || entries.Count >= 4096) { gaps++; return; }
@@ -1232,6 +1352,7 @@ public static class GuardProcessSnapshot {
     public sealed class TreeRow {
         public uint ProcessId, ParentProcessId;
         public int IdentityError;
+        public string IdentityApi, SnapshotUtc, LookupFailedUtc;
         public DateTime CreationDate;
         public string ExecutablePath;
     }
@@ -1249,17 +1370,20 @@ public static class GuardProcessSnapshot {
         if (snapshot == new IntPtr(-1)) throw new System.ComponentModel.Win32Exception();
         try {
             long cutoff = DateTime.UtcNow.ToFileTimeUtc();
+            string snapshotUtc=DateTime.FromFileTimeUtc(cutoff).ToString("o");
             var item = new ProcessEntry();
             item.Size = (uint)Marshal.SizeOf(item);
             if (!Process32First(snapshot, ref item)) throw new System.ComponentModel.Win32Exception();
             do {
                 if (item.Id == 0) continue;
-                var row = new TreeRow { ProcessId=item.Id, ParentProcessId=item.Parent };
+                var row = new TreeRow { ProcessId=item.Id, ParentProcessId=item.Parent, SnapshotUtc=snapshotUtc };
                 bool critical = String.Equals(item.Name,"claude.exe",StringComparison.OrdinalIgnoreCase) ||
                                 String.Equals(item.Name,"cowork-svc.exe",StringComparison.OrdinalIgnoreCase);
                 IntPtr h = OpenProcess(0x1000, false, (int)item.Id);
                 if (h == IntPtr.Zero) {
                     row.IdentityError=Marshal.GetLastWin32Error();
+                    row.IdentityApi="OpenProcess";
+                    if (row.IdentityError==87) row.LookupFailedUtc=DateTime.UtcNow.ToString("o");
                     if (critical) throw new InvalidOperationException("Application identity unavailable.");
                     rows.Add(row);
                     continue;
@@ -1274,7 +1398,7 @@ public static class GuardProcessSnapshot {
                     if (born>cutoff) throw new InvalidOperationException("Snapshot creation order is uncertain.");
                     row.CreationDate=DateTime.FromFileTimeUtc(born).ToLocalTime();
                     if (QueryFullProcessImageName(h,0,path,ref size)) row.ExecutablePath=path.ToString(0,size);
-                    else { row.IdentityError=Marshal.GetLastWin32Error(); if (critical) throw new System.ComponentModel.Win32Exception(row.IdentityError); }
+                    else { row.IdentityError=Marshal.GetLastWin32Error(); row.IdentityApi="QueryFullProcessImageName"; if (critical) throw new System.ComponentModel.Win32Exception(row.IdentityError); }
                     // MSIX on another volume can expose a physical WindowsApps path here,
                     // while AppxPackage/CIM use the registered path. Never rewrite a prefix blindly.
                     if (NeedsModule(row.ExecutablePath,installPath)) {
@@ -1480,8 +1604,25 @@ function Get-GuardProcessFindings($History, $Snapshot, $Cutoff, $SnapshotError) 
 
 function Submit-GuardProcessBatch($Log, $Rows) {
     $text = [Text.StringBuilder]::new()
-    foreach ($row in $Rows) {
-        $null = $text.AppendLine((ConvertTo-Json -InputObject $row -Compress -Depth 8 -ErrorAction Stop))
+    $json=$null
+    # Fixed, shallow process rows only. Reuse the framework serializer for this batch.
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        try {
+            if (!('System.Web.Script.Serialization.JavaScriptSerializer' -as [type])) {
+                Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
+            }
+            $json=[System.Web.Script.Serialization.JavaScriptSerializer]::new()
+        } catch { $json=$null }
+    }
+    if ($json) {
+        foreach ($row in $Rows) {
+            $json.Serialize($row,$text)
+            $null=$text.AppendLine()
+        }
+    } else {
+        foreach ($row in $Rows) {
+            $null = $text.AppendLine((ConvertTo-Json -InputObject $row -Compress -Depth 8 -ErrorAction Stop))
+        }
     }
     Write-GuardLines $Log $text.ToString()
     if ($script:GuardStats -and !$script:GuardStats.SeenCode) {
@@ -1501,18 +1642,18 @@ function Save-GuardSessionIndex($Directory, $Session, $Stats, $Outcome) {
     $file = Join-Path $folder ($Stats.Start.ToString('yyyyMMdd-HHmmss') + '-' + $Session + '.json')
     Complete-GuardSummaryGaps $Stats
     $index = [ordered]@{
-        Version='2.6.0-rc.7'; Session=$Session; Outcome=$Outcome; Level=Get-GuardReportLevel $Stats $Outcome
+        Version='2.6.0-rc.8'; Session=$Session; Outcome=$Outcome; Level=Get-GuardReportLevel $Stats $Outcome
         Start=$Stats.Start.ToString('o'); End=[DateTimeOffset]::Now.ToString('o')
         Gaps=@($Stats.Gaps.Clone().Keys); DetailRetention='Rotating'; DetailCompleteness='NotVerified'
     }
     foreach ($key in 'AcquiredAt','ReleaseAt','Lease','Locked','Interruption','Stage','AckFailure','CodeUpdate',
         'Checks','RetrySuccess','ProbeMs','ProbeCodes','Attempts','ProbeIssues','Forwarded','DialFailed','Direct',
         'StageTotals','ResourcesByRole','DialReasons','LaterForwarded','MaxFollowupMs','SkippedDials',
-        'AfterLocal','AfterExternal','AfterForwarded','Unexpected','OriginConflict','TimeOnlyExits','IdentityErrors','NearbyExits','CandidateCount','SkippedCandidates','UpdateKind','ProbeCancelled',
+        'AfterLocal','AfterExternal','AfterForwarded','Unexpected','OriginConflict','SnapshotMatches','SnapshotMultiple','TimeOnlyExits','AmbiguousExits','IdentityApis','IdentityOmitted','IdentityErrors','NearbyExits','CandidateCount','SkippedCandidates','UpdateKind','ProbeCancelled',
         'Dns','Batches','UniqueEvents','IdentityBatches','IdentityReasons','FirstIdentity','LastIdentity') {
         $index[$key]=$Stats[$key]
     }
-    foreach ($key in 'Starts','Stops','ElapsedMs','ReadMs','ProcessMs','Commits') {
+    foreach ($key in 'Starts','Stops','ElapsedMs','ReadMs','ProcessMs','ParsedEvents','OpenMs','ParseMs','WriteMs','Commits') {
         $index[$key]=$Stats.ProcessCounts.$key
     }
     $json = $index | ConvertTo-Json -Depth 6 -ErrorAction Stop
@@ -1521,10 +1662,45 @@ function Save-GuardSessionIndex($Directory, $Session, $Stats, $Outcome) {
     [IO.File]::Move($tmp,$file)
 }
 
+function New-GuardProcessReader([string]$Path) {
+    $xpath='*[System[(EventID=1 or EventID=2) and Provider[@Name="Microsoft-Windows-Kernel-Process"]]]'
+    $query=[Diagnostics.Eventing.Reader.EventLogQuery]::new($Path,[Diagnostics.Eventing.Reader.PathType]::FilePath,$xpath)
+    $query.ReverseDirection=$false
+    $query.TolerateQueryErrors=$false
+    [Diagnostics.Eventing.Reader.EventLogReader]::new($query)
+}
+
+function Initialize-GuardProcessParser {
+    if ('GuardProcessXml' -as [type]) { return }
+    Add-Type -ReferencedAssemblies System.Xml.dll -TypeDefinition @'
+using System;
+using System.Collections;
+using System.Xml;
+public static class GuardProcessXml {
+    public static Hashtable Parse(string xml) {
+        var fields=new Hashtable(StringComparer.OrdinalIgnoreCase);
+        var doc=new XmlDocument { XmlResolver=null };
+        doc.LoadXml(xml);
+        foreach (XmlElement item in doc.GetElementsByTagName("Data")) {
+            string name=item.GetAttribute("Name");
+            switch (name.ToUpperInvariant()) {
+                case "PROCESSID": case "PARENTPROCESSID": case "CREATETIME":
+                case "IMAGENAME": case "PACKAGEFULLNAME": case "EXITCODE":
+                    fields[name]=item.InnerText; break;
+            }
+        }
+        if (String.IsNullOrEmpty(fields["ProcessID"] as string))
+            throw new FormatException("Missing process identity.");
+        return fields;
+    }
+}
+'@
+}
+
 function Save-GuardProcessAudit($Directory, $Session, $Trace, $Package, $ProxyId, [switch]$AfterRelease) {
     if (!$Trace) { return }
     $snapshot = $null
-    $events = $null
+    $reader = $null
     $elapsed = [Diagnostics.Stopwatch]::StartNew()
     $commits = 0
     $rows = [Collections.Generic.List[object]]::new()
@@ -1548,15 +1724,24 @@ function Save-GuardProcessAudit($Directory, $Session, $Trace, $Package, $ProxyId
         $log = Join-Path $Directory 'Evidence\session-evidence.jsonl'
         $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($log))
         $readStart = $elapsed.ElapsedMilliseconds
-        $events = Get-WinEvent -Path $Trace.Path -Oldest -FilterXPath '*[System[(EventID=1 or EventID=2) and Provider[@Name="Microsoft-Windows-Kernel-Process"]]]' -ErrorAction Stop
-        $processStart = $elapsed.ElapsedMilliseconds
-        foreach ($event in $events) {
+        Initialize-GuardProcessParser
+        $reader=New-GuardProcessReader $Trace.Path
+        $openMs=$elapsed.ElapsedMilliseconds-$readStart
+        $readMs=$openMs
+        $readCount=0
+        $parseTicks=0L
+        $readTicks=0L
+        $writeMs=0L
+        while ($true) {
+            $before=$elapsed.ElapsedTicks
+            $event=$reader.ReadEvent()
+            $readTicks+=$elapsed.ElapsedTicks-$before
+            if ($null -eq $event) { break }
             try {
-                $xml = [xml]$event.ToXml()
-                $fields = @{}
-                foreach ($field in $xml.GetElementsByTagName('Data')) {
-                    $fields[$field.GetAttribute('Name')] = $field.InnerText
-                }
+                $before=$elapsed.ElapsedTicks
+                $fields=[GuardProcessXml]::Parse($event.ToXml())
+                $readCount++
+                $parseTicks+=$elapsed.ElapsedTicks-$before
                 $at = $event.TimeCreated.ToUniversalTime()
                 $isStart=$event.Id -eq 1
             } finally {
@@ -1564,7 +1749,12 @@ function Save-GuardProcessAudit($Directory, $Session, $Trace, $Package, $ProxyId
             }
             $type = Add-GuardProcessBoundary $history $isStart $fields $at $Package $ProxyId $observeFrom
             if (!$type) { continue }
-            if ($type -eq 'ProcessExited' -and $script:GuardStats.ExitCandidates.Count) {
+            $idText=[string]$fields.ProcessID
+            if ($isStart) {
+                if ($script:GuardStats -and $script:GuardStats.UnknownBirths.ContainsKey($idText)) {
+                    Add-GuardSnapshotStart $script:GuardStats $idText $fields.ParentProcessID $fields.CreateTime
+                }
+            } elseif ($script:GuardStats -and ($script:GuardStats.ExitCandidates.ContainsKey($idText) -or $script:GuardStats.UnknownBirths.ContainsKey($idText))) {
                 Compare-GuardExitTime $script:GuardStats $fields $at
             }
             $rows.Add(@{ Time=[DateTimeOffset]::UtcNow.ToString('o'); Session=$Session; Type=$type; Data=@{
@@ -1573,19 +1763,27 @@ function Save-GuardProcessAudit($Directory, $Session, $Trace, $Package, $ProxyId
                 Image = $fields.ImageName; ExitCode = $fields.ExitCode
             }})
             if ($rows.Count -ge 256) {
+                $before=$elapsed.ElapsedMilliseconds
                 Submit-GuardProcessBatch $log $rows
+                $writeMs+=$elapsed.ElapsedMilliseconds-$before
                 $commits++
             }
         }
+        if (!$readCount) { throw 'No process events in trace.' }
         if ($rows.Count) {
+            $before=$elapsed.ElapsedMilliseconds
             Submit-GuardProcessBatch $log $rows
+            $writeMs+=$elapsed.ElapsedMilliseconds-$before
             $commits++
         }
+        $readMs+=[long]($readTicks*1000.0/[Diagnostics.Stopwatch]::Frequency)
+        $parseMs=[long]($parseTicks*1000.0/[Diagnostics.Stopwatch]::Frequency)
         $findings = @(Get-GuardProcessFindings $history $snapshot $cutoff $snapshotError)
         foreach ($finding in $findings) { Write-GuardEvidence $Directory $Session 'ProcessBoundary' $finding }
         Write-GuardEvidence $Directory $Session 'ProcessAuditSummary' @{
             Commits=$commits; ElapsedMs=$elapsed.ElapsedMilliseconds
-            ReadMs=($processStart-$readStart); ProcessMs=($elapsed.ElapsedMilliseconds-$processStart)
+            ReadMs=$readMs; ProcessMs=($elapsed.ElapsedMilliseconds-$readStart-$readMs)
+            ParsedEvents=$readCount; OpenMs=$openMs; ParseMs=$parseMs; WriteMs=$writeMs
             Starts=$history.Starts; Stops=$history.Stops; LateExits=$history.Late
             WithoutObservedExit=@($history.Active.Values | ForEach-Object { $_.PID })
             MissingStarts=$history.MissingStarts.Count; Unresolved=$findings.Count
@@ -1598,8 +1796,9 @@ function Save-GuardProcessAudit($Directory, $Session, $Trace, $Package, $ProxyId
         Write-GuardEvidence $Directory $Session 'ProcessAuditGap' @{ Reason='TraceFailed'; ErrorCode=$_.Exception.HResult; Pending=$rows.Count; Commits=$commits }
         if ($script:GuardStats) { $script:GuardStats.Gaps['进程审计收尾失败'] = 1 }
     } finally {
-        foreach ($entry in $events) {
-            if ($entry -is [Diagnostics.Eventing.Reader.EventRecord]) { $entry.Dispose() }
+        if ($reader) {
+            try { $reader.Dispose() }
+            catch { Write-GuardEvidence $Directory $Session 'ProcessAuditGap' @{ Reason='CleanupFailed'; ErrorCode=$_.Exception.HResult } }
         }
         try { [IO.File]::Delete($Trace.Path) }
         catch { Write-GuardEvidence $Directory $Session 'ProcessAuditGap' @{ Reason='CleanupFailed'; ErrorCode=$_.Exception.HResult } }

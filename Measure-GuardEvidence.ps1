@@ -43,7 +43,10 @@ foreach ($file in $paths) {
             $diag.IdentityBatches++
             foreach ($reason in $d.Reasons) { $diag.IdentityReasons[$reason]++ }
             if ($event.Time) { Add-GuardIdentityExample $diag $d ([datetimeoffset]$event.Time).UtcDateTime }
-        } elseif ($event.Type -eq 'ProcessExited' -and $d.EventUtc -and $diag.ExitCandidates.Count) {
+        } elseif ($event.Type -eq 'ProcessStarted' -and $diag.UnknownBirths.ContainsKey([string]$d.PID)) {
+            $born=if ($d.Created -is [datetime]) { $d.Created.ToString('o') } else { $d.Created }
+            Add-GuardSnapshotStart $diag ([string]$d.PID) $d.ParentPID $born
+        } elseif ($event.Type -eq 'ProcessExited' -and $d.EventUtc -and ($diag.ExitCandidates.ContainsKey([string]$d.PID) -or $diag.UnknownBirths.ContainsKey([string]$d.PID))) {
             $born=if ($d.Created -is [datetime]) { $d.Created.ToString('o') } else { $d.Created }
             Compare-GuardExitTime $diag @{ProcessID=$d.PID;CreateTime=$born} ([datetimeoffset]$d.EventUtc).UtcDateTime
         }
@@ -229,8 +232,9 @@ if ($released) {
 [pscustomobject]@{
     StageTotals=$diag.StageTotals; ResourcesByRole=$diag.ResourcesByRole; ProcessCounts=$diag.ProcessCounts
     DialReasons=$diag.DialReasons; LaterForwarded=$diag.LaterForwarded; MaxFollowupMs=$diag.MaxFollowupMs; SkippedDials=$diag.SkippedDials
-    IdentityErrors=$diag.IdentityErrors; IdentityReasons=$diag.IdentityReasons; IdentityBatches=$diag.IdentityBatches
-    NearbyExits=$diag.NearbyExits; TimeOnlyExits=$diag.TimeOnlyExits; CandidateCount=$diag.CandidateCount; SkippedCandidates=$diag.SkippedCandidates
+    IdentityApis=$diag.IdentityApis; IdentityOmitted=$diag.IdentityOmitted; IdentityErrors=$diag.IdentityErrors; IdentityReasons=$diag.IdentityReasons; IdentityBatches=$diag.IdentityBatches
+    SnapshotMatches=$diag.SnapshotMatches; SnapshotMultiple=$diag.SnapshotMultiple
+    AmbiguousExits=$diag.AmbiguousExits; NearbyExits=$diag.NearbyExits; TimeOnlyExits=$diag.TimeOnlyExits; CandidateCount=$diag.CandidateCount; SkippedCandidates=$diag.SkippedCandidates
     CodeUpdate=$diag.CodeUpdate; UpdateKind=$diag.UpdateKind; ProbeCancelled=$diag.ProbeCancelled
     ProbeIssues=$diag.ProbeIssues; Unexpected=$diag.Unexpected; IngressUnverified=$unknownIngress
     OriginConflict=$diag.OriginConflict

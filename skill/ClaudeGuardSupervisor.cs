@@ -1,4 +1,4 @@
-﻿namespace GuardWatch {
+namespace GuardWatch {
     using System;
     using System.Diagnostics;
     using System.IO;
@@ -220,6 +220,7 @@
                 if(!child.WaitForExit(RoundTrip))
                     throw new TimeoutException("Guard supervisor release unconfirmed.");
                 int code=child.ExitCode;
+                if(code==22) throw new InvalidOperationException("WFP lease release unconfirmed.");
                 if(code!=0 && code!=20 && code!=21)
                     throw new InvalidOperationException("Guard supervisor release unconfirmed.");
                 ReleaseConfirmedUtc=child.ExitTime.ToUniversalTime().ToString("o");
@@ -230,7 +231,29 @@
 
         static long Wall() { return DateTime.UtcNow.Ticks/TimeSpan.TicksPerMillisecond; }
         // No pipe, console, audit or log writes in the expiry loop.
+        sealed class ReleaseFailure : Exception {
+            internal ReleaseFailure(Exception cause) : base("WFP lease release unconfirmed.",cause) {}
+        }
+
+        static void ReleaseLease(ref IDisposable lease, ref string detail) {
+            var current=lease;
+            lease=null;
+            if(current==null) return;
+            try { current.Dispose(); }
+            catch(Exception ex) {
+                object status=ex.Data["WfpCloseStatus"];
+                detail=" close="+(status is uint ? ((uint)status).ToString("X8") : "unknown");
+                throw new ReleaseFailure(ex);
+            }
+        }
+
         public static int Serve(Guid session,int brokerId,long born,int proxyId,long proxyBorn,
+            string directory,string[] paths,string baseline) {
+            try { return ServeCore(session,brokerId,born,proxyId,proxyBorn,directory,paths,baseline); }
+            catch(ReleaseFailure) { return 22; }
+        }
+
+        static int ServeCore(Guid session,int brokerId,long born,int proxyId,long proxyBorn,
             string directory,string[] paths,string baseline) {
             string id=session.ToString("N");
             using(var broker=Process.GetProcessById(brokerId))
@@ -271,6 +294,7 @@
                 string challenge=null;
                 IDisposable lease=null;
                 bool clean=false;
+                string detail="";
                 try {
                     while(!broker.HasExited && !proxy.HasExited && clock.ElapsedMilliseconds<until && Wall()<utc) {
                         if(!ready.WaitOne(20)) continue;
@@ -281,7 +305,7 @@
                             try { if(!proxy.HasExited) proxy.Kill(); }
                             catch(InvalidOperationException) { if(!proxy.HasExited) throw; }
                             catch(System.ComponentModel.Win32Exception) { if(!proxy.HasExited) throw; }
-                            if(lease!=null) { lease.Dispose(); lease=null; }
+                            ReleaseLease(ref lease,ref detail);
                             if(!proxy.WaitForExit(750)) return 21;
                             clean=true;
                             return 0;
@@ -305,12 +329,12 @@
                     }
                     return 20;
                 } finally {
-                    try { if(lease!=null) lease.Dispose(); }
+                    try { ReleaseLease(ref lease,ref detail); }
                     finally {
                         if(!clean) {
                             try { if(!proxy.HasExited) proxy.Kill(); } catch(Exception) {}
                             try {File.WriteAllText(Path.Combine(directory,"State","supervisor-"+id+".log"),
-                                DateTime.UtcNow.ToString("o")+" supervision lost; verify lockdown");} catch(Exception) {}
+                                DateTime.UtcNow.ToString("o")+" supervision lost; verify lockdown"+detail);} catch(Exception) {}
                         }
                     }
                 }

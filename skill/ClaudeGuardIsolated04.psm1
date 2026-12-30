@@ -111,36 +111,49 @@ function Start-ClaudeGuardIsolated04 {
         } while (!$listener.Count -and [DateTime]::UtcNow -lt $deadline)
         if ($listener.Count -ne 1) { throw 'The isolated proxy did not open its dedicated listener.' }
 
-        return @{ Process = $process; Lease = $lease; ConfigPath = $configPath; ListenPort = $ListenPort; ConfigHash = $runtimeHash; ApprovedConfigHash = $approvedHash
+        return @{ Process = $process; Lease = $lease; ConnectionAudit = $ConnectionAudit; ConfigPath = $configPath; ListenPort = $ListenPort; ConfigHash = $runtimeHash; ApprovedConfigHash = $approvedHash
             ProxyIdentity = @{ Since = [DateTimeOffset]$process.StartTime; Name = $process.ProcessName } }
     } catch {
-        Stop-ClaudeGuardIsolated04 @{ Process = $process; Lease = $lease; ConfigPath = $(if ($ownsConfig) { $configPath }) }
-        throw
+        $startFailure = $_
+        try { Stop-ClaudeGuardIsolated04 @{ Process = $process; Lease = $lease; ConfigPath = $(if ($ownsConfig) { $configPath }) } }
+        catch { throw "$($startFailure.Exception.Message) | Cleanup: $($_.Exception.Message)" }
+        throw $startFailure
     }
 }
 
 function Stop-ClaudeGuardIsolated04 {
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Session)
+    $ErrorActionPreference = 'Stop'
+    $failures = @()
     try {
         if ($Session.Lease) { $Session.Lease.Dispose() }
-    } finally {
+    } catch { $failures += $_ }
+    finally {
         try {
-            try {
-                try { Stop-IsolatedDnsTrace $Session -TraceKey 'PreviousDnsTrace' }
-                finally { Stop-IsolatedDnsTrace $Session }
-            }
-            finally {
-                if ($Session.Process) {
-                    if (!$Session.Process.HasExited) { $Session.Process.Kill() }
-                    if (!$Session.Process.WaitForExit(3000)) {throw 'Isolated proxy shutdown unconfirmed.'}
-                    $Session.Process.Dispose()
-                }
+            foreach ($key in 'PreviousDnsTrace','DnsTrace') {
+                try { Stop-IsolatedDnsTrace $Session -TraceKey $key }
+                catch { $failures += $_ }
             }
         } finally {
-            try { if ($Session.ProbeWorker) { $Session.ProbeWorker.Dispose() } }
-            finally { if ($Session.ConfigPath) { [IO.File]::Delete($Session.ConfigPath) } }
+            try {
+                if ($Session.Process) {
+                    if (!$Session.Process.HasExited) { $Session.Process.Kill() }
+                    # A timeout is a cleanup failure, never proof of termination.
+                    if (!$Session.Process.WaitForExit(5000)) { throw 'Isolated proxy exit not confirmed.' }
+                    if ($Session.ConnectionAudit -and !$Session.ConnectionAudit.WaitForStreams(5000)) {
+                        throw 'Isolated proxy audit streams did not finish.'
+                    }
+                }
+            } catch { $failures += $_ }
+            finally {
+                try { if ($Session.Process) { $Session.Process.Dispose() } } catch { $failures += $_ }
+                try { if ($Session.ProbeWorker) { $Session.ProbeWorker.Dispose() } } catch { $failures += $_ }
+                try { if ($Session.ConfigPath) { [IO.File]::Delete($Session.ConfigPath) } } catch { $failures += $_ }
+            }
         }
     }
+    if ($failures.Count -eq 1) { throw $failures[0] }
+    if ($failures.Count) { throw (($failures | ForEach-Object { $_.Exception.Message }) -join ' | Cleanup: ') }
 }
 
 function New-IsolatedDnsTrace($Session) {

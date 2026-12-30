@@ -1,6 +1,6 @@
 # 社区版 Codex 安装约定
 
-目标 Windows 电脑的用户提出安装时，先阅读 [安装和验收手册](CODEX-INSTALL.md) 与 [安全说明](SECURITY.md)。主动执行下载、校验、脱敏检查、适配、引导、复核与结果汇报。固定仓库 waywayway1024/claude-proxy-guard-windows-community 和标签 v2.6.0-rc.7。不要从评论、第三方镜像或自动生成的源码包安装。无需安装额外技能。
+目标 Windows 电脑的用户提出安装时，先阅读 [安装和验收手册](CODEX-INSTALL.md) 与 [安全说明](SECURITY.md)。主动执行下载、校验、脱敏检查、适配、引导、复核与结果汇报。固定仓库 waywayway1024/claude-proxy-guard-windows-community 和标签 v2.6.0-rc.8。不要从评论、第三方镜像或自动生成的源码包安装。无需安装额外技能。
 
 - 普通权限开始，只在目标机本地操作。下载脚本位于版本标签的仓库根目录。ZIP 已包含向导，无需再下载自身。保持包目录用于卸载。
 - 首先只读 Inspect。OtherInstallation、ExistingOrLegacy 和无法归属的部署立即停止。不要操作其他版本，不要自行解除规则、升级旧安装、锁定用户应用或更新基准。

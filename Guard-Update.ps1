@@ -48,19 +48,34 @@ function Get-GuardPendingUpdateId($Root,[string]$RestoreId='') {
     return $pendingId
 }
 
-function Open-GuardUpdateLock($Root) {
+function Assert-GuardCleanIsolation($Root) {
+    $folder=Join-Path $Root 'Isolated04'
+    Assert-GuardUpdateItem $folder
+    if([IO.Directory]::GetFileSystemEntries($folder,'session.json').Length){
+        throw 'Residual isolated proxy configuration. Complete protected recovery first.'
+    }
+}
+
+function Open-GuardUpdateLock($Root,[switch]$ReadOnly) {
     Assert-GuardUpdateItem $Root
     $state=Join-Path $Root 'State'
     Assert-GuardUpdateItem $state
     $path=Join-Path $state 'strict-session.lock'
     Assert-GuardOptionalItem $path
-    $handle=[IO.File]::Open($path,'OpenOrCreate','ReadWrite','None')
+    $handle=if($ReadOnly){[IO.File]::Open($path,'Open','Read','None')}
+            else{[IO.File]::Open($path,'OpenOrCreate','ReadWrite','None')}
     try {
         $stateFile=Join-Path $state 'strict-state.json'
         Assert-GuardUpdateItem $stateFile
         $record=Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
         if ($handle.Length -or $record.Version -ne 1 -or $record.Status -cne 'Ready' -or !$record.Baseline) {
             throw 'Update requires an idle Ready state without a fallback marker.'
+        }
+        if ($record.PSObject.Properties['UnlockReceipt']) {
+            $strictModule=Import-Module (Join-Path $PSScriptRoot 'skill\ClaudeGuardStrict.psm1') -Scope Local -PassThru -ErrorAction Stop
+            if (!(& $strictModule {param($d,$r) Test-StrictUnlockReceipt $d $r} $state $record.UnlockReceipt)) {
+                throw 'Update requires a complete manual unlock receipt.'
+            }
         }
         return $handle
     } catch { $handle.Dispose(); throw }

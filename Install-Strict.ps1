@@ -1,6 +1,7 @@
 ﻿param(
     [Parameter(Mandatory)][ValidateSet('Inspect','Setup','Trial','Activate','Uninstall','UpdateStrictMonitoring','RestoreStrictMonitoring','SyncStrictPaths')][string]$Action,
     [ValidatePattern('^[a-f0-9]{32}$')][string]$RestoreId,
+    [hashtable]$ExpectedBaseline,
     [switch]$SyncBeforeUpdate
 )
 
@@ -94,6 +95,12 @@ if ($Action -in 'UpdateStrictMonitoring','RestoreStrictMonitoring') {
     } else {
         if ($RestoreId) {throw 'RestoreId requires RestoreStrictMonitoring.'}
         Invoke-GuardFileUpdate -Root $target -Source $source -CheckIdle $idleCheck -Prepare {
+            Assert-GuardCleanIsolation $target
+            if ($null -ne $ExpectedBaseline) {
+                foreach ($name in Get-GuardUpdateFiles) {
+                    if ((Get-GuardUpdateHash "$target\$name") -cne $ExpectedBaseline[$name]) {throw "Transaction baseline drift: $name"}
+                }
+            }
             Protect-GuardIsolation $iso
             if ($SyncBeforeUpdate) {
                 Add-Type -Path (Join-Path $target 'ClaudeGuardWfpPaths.cs')

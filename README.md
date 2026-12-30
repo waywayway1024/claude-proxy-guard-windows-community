@@ -2,17 +2,23 @@
 
 让目标电脑上的 Codex 帮你安装和验收 Claude Desktop 的代理保护。适用于 **Windows PowerShell 5.1 x64、打包版 Claude Desktop、Clash Verge Rev 和具体的 Shadowsocks 节点**。
 
-[下载安装包](https://github.com/waywayway1024/claude-proxy-guard-windows-community/releases/download/v2.6.0-rc.7/ClaudeProxyGuard-Community-v2.6.0-rc.7.zip) · [发布说明与校验值](https://github.com/waywayway1024/claude-proxy-guard-windows-community/releases/tag/v2.6.0-rc.7) · [完整教程](CODEX-INSTALL.md) · [安全说明](SECURITY.md) · [MIT](LICENSE)
+[下载安装包](https://github.com/waywayway1024/claude-proxy-guard-windows-community/releases/download/v2.6.0-rc.8/ClaudeProxyGuard-Community-v2.6.0-rc.8.zip) · [发布说明与校验值](https://github.com/waywayway1024/claude-proxy-guard-windows-community/releases/tag/v2.6.0-rc.8) · [完整教程](CODEX-INSTALL.md) · [安全说明](SECURITY.md) · [MIT](LICENSE)
 
-**v2.6.0-rc.7 预发布，首次请在可恢复的独立 Windows 设备上测试。** 这是社区项目，与 Anthropic、OpenAI、Clash Verge Rev 无隶属关系。
+**v2.6.0-rc.8 预发布，首次请在可恢复的独立 Windows 设备上测试。** 这是社区项目，与 Anthropic、OpenAI、Clash Verge Rev 无隶属关系。
+
+## rc.8 同步内容
+
+本版合入 v2.6.0 稳定版的 B01–B08 修复，保留社区版独立部署和单端口许可。重点包括 WFP 许可释放结果、关停与解锁顺序、恢复凭据校验、升级前文件核验、进程身份关联与会话终审。进程快速退出或 PID 重用造成的身份缺口仍需报告，不把辅助关联当作完整证明。
+
+新设备按下面的指令操作。已有 rc.7 的设备请保留现有部署，阅读 [维护边界](CODEX-INSTALL.md#maintenance)。首次安装向导不会自动升级旧安装。
 
 ## 最简单的用法
 
 在目标电脑打开 Codex，复制下面整段。无需登录本项目的 GitHub 账号。
 
-> 请在我这台 Windows 电脑上安装并验收 Claude Proxy Guard 社区版。打开 https://github.com/waywayway1024/claude-proxy-guard-windows-community ，先读 AGENTS.md 和 CODEX-INSTALL.md，使用固定版本 v2.6.0-rc.7。请直接负责下载、核验、环境检查、排查、安装、试运行、启用和正式验收，不要只给我操作清单。发现其他版本就停下保护原环境。由我本人在本地窗口确认 UAC、审计、节点和出口；启动或关闭 Claude 前须征得我同意。不要读取聊天、索取密码或输出隐私信息。最后给出实际通过项、未验证项和恢复方法。
+> 请在我这台 Windows 电脑上安装并验收 Claude Proxy Guard 社区版。打开 https://github.com/waywayway1024/claude-proxy-guard-windows-community ，先读 AGENTS.md 和 CODEX-INSTALL.md，使用固定版本 v2.6.0-rc.8。请直接负责下载、核验、环境检查、排查、安装、试运行、启用和正式验收，不要只给我操作清单。发现其他版本就停下保护原环境。由我本人在本地窗口确认 UAC、审计、节点和出口；启动或关闭 Claude 前须征得我同意。不要读取聊天、索取密码或输出隐私信息。最后给出实际通过项、未验证项和恢复方法。
 
-Codex 没有浏览器搜索结果时，直接打开 [固定版本教程](https://github.com/waywayway1024/claude-proxy-guard-windows-community/blob/v2.6.0-rc.7/CODEX-INSTALL.md)。无需安装额外 Skill。若 Codex 只能在云端执行，必须先切换到能访问目标机桌面的本地会话。
+Codex 没有浏览器搜索结果时，直接打开 [固定版本教程](https://github.com/waywayway1024/claude-proxy-guard-windows-community/blob/v2.6.0-rc.8/CODEX-INSTALL.md)。无需安装额外 Skill。若 Codex 只能在云端执行，必须先切换到能访问目标机桌面的本地会话。
 
 ## 你和 Codex 各自做什么
 

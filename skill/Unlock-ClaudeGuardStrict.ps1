@@ -9,6 +9,45 @@ param(
 $migrate = $PSCmdlet.ParameterSetName -eq 'Migration'
 
 $ErrorActionPreference = 'Stop'
+# Called under the ordinary recovery lock, or from the migration's locked Observe.
+function Invoke-GuardUnlockProbe {
+    param($StateDirectory, [IO.FileStream]$SessionLock, [scriptblock]$StartProxy,
+          [scriptblock]$CheckRoute, [switch]$Migration)
+    $stop = @{ Attempted=$false }
+    $failure = $null
+    $session = & $StartProxy
+    try {
+        $finish = {
+            $stop.Attempted = $true
+            Stop-ClaudeGuardIsolated04 $session
+            if (Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -in 'Claude','MihomoStrict','ProbeCurl' }) {
+                throw 'Guard no longer idle.'
+            }
+        }
+        if ($Migration) {
+            $observed = & $CheckRoute $session
+            $null = & $finish
+            return $observed
+        }
+        if (!$SessionLock) { throw 'Missing recovery lock.' }
+        Confirm-ClaudeGuardStrictState -StateDirectory $StateDirectory -SessionLock $SessionLock -Observe {
+            & $CheckRoute $session
+        } -BeforeCommit $finish
+    } catch {
+        $failure = $_
+        throw
+    } finally {
+        if (!$stop.Attempted) {
+            try { Stop-ClaudeGuardIsolated04 $session }
+            catch {
+                if (!$failure) { throw }
+                throw "$($failure.Exception.Message) | Cleanup: $($_.Exception.Message)"
+            }
+        }
+    }
+}
+
+$recoveryLock=$null
 $versionHandle=$null
 $guardLoaded=$false
 try {
@@ -32,7 +71,10 @@ try {
         $state=Get-GuardStartupState $stateDirectory
         if ($state.Status -cne 'LOCKDOWN' -or (Get-Process Claude,MihomoStrict -ErrorAction SilentlyContinue)) { throw 'Migration requires idle LOCKDOWN.' }
         if ($ApplyMigration -and (Read-Host "确认仅迁移 $ExpectedIPv4 到 $NewIPv4 并解除锁定，请重新输入新地址") -cne $NewIPv4) { throw 'Migration cancelled.' }
-    } else { $state = Resolve-GuardInterruptedSession $stateDirectory $iso }
+    } else {
+        $recoveryLock = [IO.File]::Open((Join-Path $stateDirectory 'strict-session.lock'),'OpenOrCreate','ReadWrite','None')
+        $state = Resolve-GuardInterruptedSession $stateDirectory $iso -SessionLock $recoveryLock
+    }
     if ($state.Status -ceq 'Ready') {
         Write-Host '严格模式已就绪，可以使用原来的桌面保护快捷方式。'
         return
@@ -56,44 +98,48 @@ try {
     foreach ($item in $approved.Settings.PSObject.Properties) {
         $settings[$item.Name] = $item.Value
     }
-    # Run the entire temporary session under the state lock. Cleanup must succeed before Ready.
-    $observeRoute = {
+    $startProxy = {
         Write-Host '正在启动隔离代理以验证解锁条件。'
-        $session = Start-ClaudeGuardIsolated04 -ApprovedNode $settings `
+        Start-ClaudeGuardIsolated04 -ApprovedNode $settings `
             -IngressAddress ([Net.IPAddress]::Parse($approved.IngressAddress)) `
             -Policy 'daa3117c-6146-4c47-bf09-9d106194e262' -Directory $iso
+    }
+    $observeRoute = {
+        param($session)
         Write-Host '通过 · 隔离代理已启动。'
-        try {
-            Write-Host '正在检查 Clash 全局模式和批准的节点。'
-            if ((Invoke-GuardBrokerMihomo '/configs').mode -cne 'global' -or
-                (Invoke-GuardBrokerMihomo '/proxies/GLOBAL').now -cne $approved.Node) {
-                throw '请将 Clash 切回全局模式并选中已批准的节点。'
-            }
-            Write-Host '通过 · Clash 全局模式和节点正确。'
-            $evidence = Get-ClaudeGuardIsolatedEvidence -Session $session -Node $approved.Node `
-                -ProbePath (Join-Path $root 'ProbeCurl.exe') `
-                -ProbePolicy 'fcf6b118-6e65-410a-9d9f-e50a99b24b4e' `
-                -CrossCheckIPv4:$migrate -InstallPath $packages[0].InstallLocation -ReportCheck { param($message) Write-Host $message }
-            if (!$migrate -or $ApplyMigration) {
-                $scan = Sync-GuardCurrentPaths $root
-                Assert-GuardPathScan $scan
-                if ($scan.Package.PackageFullName -ine $packages[0].PackageFullName) { throw 'Claude changed during unlock. Retry verification.' }
-                foreach ($path in $scan.Code) { Assert-GuardCodePublisher $path }
-                Write-Host '正在核对已批准的出口基准。'
-            }
-            if ((Invoke-GuardBrokerMihomo '/configs').mode -cne 'global' -or
-                (Invoke-GuardBrokerMihomo '/proxies/GLOBAL').now -cne $approved.Node) {throw 'Clash selection changed.'}
-            $evidence
-        } finally {
-            Stop-ClaudeGuardIsolated04 $session
-            if (Get-Process Claude,MihomoStrict,ProbeCurl -ErrorAction SilentlyContinue) {throw 'Guard no longer idle.'}
+        Write-Host '正在检查 Clash 全局模式和批准的节点。'
+        if ((Invoke-GuardBrokerMihomo '/configs').mode -cne 'global' -or
+            (Invoke-GuardBrokerMihomo '/proxies/GLOBAL').now -cne $approved.Node) {
+            throw '请将 Clash 切回全局模式并选中已批准的节点。'
         }
+        Write-Host '通过 · Clash 全局模式和节点正确。'
+        $evidence = Get-ClaudeGuardIsolatedEvidence -Session $session -Node $approved.Node `
+            -ProbePath (Join-Path $root 'ProbeCurl.exe') `
+            -ProbePolicy 'fcf6b118-6e65-410a-9d9f-e50a99b24b4e' `
+            -CrossCheckIPv4:$migrate -InstallPath $packages[0].InstallLocation -ReportCheck { param($message) Write-Host $message }
+        if ($migrate -and !$ApplyMigration) { return $evidence }
+        $scan = Sync-GuardCurrentPaths $root
+        Assert-GuardPathScan $scan
+        if ($scan.Package.PackageFullName -ine $packages[0].PackageFullName) { throw 'Claude changed during unlock. Retry verification.' }
+        foreach ($path in $scan.Code) { Assert-GuardCodePublisher $path }
+        Write-Host '正在核对已批准的出口基准。'
+        if ((Invoke-GuardBrokerMihomo '/configs').mode -cne 'global' -or
+            (Invoke-GuardBrokerMihomo '/proxies/GLOBAL').now -cne $approved.Node) {throw 'Clash selection changed.'}
+        $evidence
     }
     if ($migrate) {
-        Confirm-GuardIPv4Migration -StateDirectory $stateDirectory -ExpectedIPv4 $ExpectedIPv4 -NewIPv4 $NewIPv4 -Apply:$ApplyMigration -Observe $observeRoute
+        Confirm-GuardIPv4Migration -StateDirectory $stateDirectory -ExpectedIPv4 $ExpectedIPv4 -NewIPv4 $NewIPv4 -Apply:$ApplyMigration -Observe {
+            Invoke-GuardUnlockProbe -Migration -StartProxy $startProxy -CheckRoute {
+                param($session)
+                $sample = & $observeRoute $session
+                if ((Invoke-GuardBrokerMihomo '/configs').mode -cne 'global' -or
+                    (Invoke-GuardBrokerMihomo '/proxies/GLOBAL').now -cne $approved.Node) { throw 'Clash selection changed.' }
+                $sample
+            }
+        }
         return
     }
-    Confirm-ClaudeGuardStrictState -StateDirectory $stateDirectory -Observe $observeRoute
+    Invoke-GuardUnlockProbe -StateDirectory $stateDirectory -SessionLock $recoveryLock -StartProxy $startProxy -CheckRoute $observeRoute
     Write-Host '通过 · 出口符合已批准的基准，严格模式已解锁。'
     if (!$ForProtectedStartup) {
         Write-Host '请使用原来的桌面保护快捷方式打开 Claude。'
@@ -109,11 +155,13 @@ try {
         . (Join-Path $root 'ClaudeGuardEvidence.ps1')
         Write-GuardEvidence $stateDirectory ([guid]::NewGuid().ToString('N')) 'UnlockFailed' @{ Error = $message }
     } catch { Write-Host '本次解锁记录未能保存。' -ForegroundColor Yellow }
+    if ($recoveryLock) { $recoveryLock.Dispose(); $recoveryLock=$null }
     if ($ForProtectedStartup) {
         $null = Read-Host '按回车关闭窗口'
         exit 1
     }
 } finally {
+    if ($recoveryLock) { $recoveryLock.Dispose() }
     if ($versionHandle) { $versionHandle.Dispose() }
     if (!$ForProtectedStartup -and !$migrate) { $null = Read-Host '按回车关闭窗口' }
 }
