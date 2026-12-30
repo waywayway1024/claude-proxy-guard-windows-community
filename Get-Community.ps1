@@ -3,7 +3,7 @@
 param([switch]$DownloadOnly)
 $ErrorActionPreference='Stop'
 if ($PSVersionTable.PSVersion.Major -ne 5 -or ![Environment]::Is64BitProcess) { throw 'Use 64-bit Windows PowerShell 5.1.' }
-$expected='A52787ACF0C7FC6DE0D9CAB60B9EFD101AB7B78B406F7433AAA86E7B7E01AE59'
+$expected='BF39DF1D0FB4D8DDE0235DAE7906040249B60074A0BCE928EBEF3428BFA16085'
 $base='https://github.com/waywayway1024/claude-proxy-guard-windows-community/releases/download/v2.6.0-rc.9'
 $name='ClaudeProxyGuard-Community-v2.6.0-rc.9.zip'
 $work=Join-Path $env:LOCALAPPDATA ('GuardCommunity-rc9-'+[guid]::NewGuid().ToString('N'))

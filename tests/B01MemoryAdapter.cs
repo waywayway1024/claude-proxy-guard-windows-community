@@ -64,22 +64,22 @@
         try {
             Reset("");
             var lease=OpenClaudeDesktopLease(policy,paths);
-            Require(ops==4 && commit==1 && abort==0 && close==0 && calls.Count==2,"grant");
-            foreach(int app in new[]{1,2})foreach(int port in new[]{27897})
+            Require(ops==4 && commit==1 && abort==0 && close==0 && calls.Count==4,"grant");
+            foreach(int app in new[]{1,2})foreach(int port in new[]{27897,8001})
                 Require(calls.Contains(app+"/2130706433/"+port+"/6"),"conditions");
             lease.Dispose(); lease.Dispose(); Require(close==1,"idempotent");
-            Console.WriteLine("PASS dynamic grant: 2 apps, 4 dual-stack checks, TCP loopback only, close once");
+            Console.WriteLine("PASS dynamic grant: 2 apps, 4 dual-stack checks, TCP 127.0.0.1 ports 27897 and 8001 only, close once");
             Reset("");
             using(OpenPinnedIPv4Lease(policy,new[]{a},System.Net.IPAddress.Parse("192.0.2.7"),443))
                 Require(calls.Count==1 && calls[0]=="1/3221225991/443/6","ingress");
             Console.WriteLine("PASS pinned synthetic ingress");
-            foreach(string mode in new[]{"Begin","Identity","Missing1","Missing2","Missing3","Missing4","WrongApp","Read","NotPersistent","Layer","Action","Weight","Add1","Add2","Commit"}){
+            foreach(string mode in new[]{"Begin","Identity","Missing1","Missing2","Missing3","Missing4","WrongApp","Read","NotPersistent","Layer","Action","Weight","Add1","Add2","Add3","Add4","Commit"}){
                 Reset(mode);bool denied=false;
                 try{using(OpenClaudeDesktopLease(policy,paths)){}}
                 catch(InvalidOperationException){denied=true;}
                 Require(denied && commit==0 && close==1 && abort==(mode=="Begin"?0:1),mode);
             }
-            Console.WriteLine("PASS 15 grant failures rejected, no successful commit");
+            Console.WriteLine("PASS 17 grant failures rejected, no successful commit");
             foreach(string mode in new[]{"","Add1","Add2","Remove","Commit"}){
                 Reset(mode);bool denied=false;
                 try{Replace(policy,new[]{a},new[]{b});}catch(InvalidOperationException){denied=true;}

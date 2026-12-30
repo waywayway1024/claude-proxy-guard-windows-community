@@ -183,7 +183,7 @@ public static class ClaudeGuardWfpPaths
 
     public static IDisposable OpenClaudeDesktopLease(Guid policy, string[] paths)
     {
-        return OpenProxyLease(policy, paths, 0x7f000001, 27897);
+        return OpenProxyLease(policy, paths, 0x7f000001, 27897, 8001);
     }
 
     private static IDisposable OpenProxyLease(Guid policy, string[] paths, ushort port)

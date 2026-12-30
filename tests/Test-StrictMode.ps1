@@ -433,9 +433,7 @@ public class Fixture {
      if((& $new '127.0.0.1' '8001') -ne 'AccessDenied'){throw 'Preview opened before the lease'}
      $desktopLease=[ClaudeGuardWfpPaths]::OpenClaudeDesktopLease($policy,[string[]]@($new))
      try {
-         if ((& $new '127.0.0.1' '8001') -ne 'AccessDenied') {throw 'Unexpected preview permit'}
          foreach($server in $previewListeners){
-             if ($server.LocalEndpoint.Port -eq 8001) {continue}
              if((& $new '127.0.0.1' ([string]$server.LocalEndpoint.Port)) -ne 'connected' -or !$server.Pending()){
                  throw "Desktop lease did not open port $($server.LocalEndpoint.Port)"
              }
@@ -450,7 +448,7 @@ public class Fixture {
      } finally {$desktopLease.Dispose()}
      if((& $new '127.0.0.1' '8001') -ne 'AccessDenied'){throw 'Preview remained open after the lease closed'}
  } finally {foreach($server in $previewListeners){$server.Stop()}}
- $out.Add('Desktop lease opened only the strict IPv4 loopback port and denied direct IPv4, IPv6 and unrelated loopback connections')
+ $out.Add('Desktop lease opened only TCP 127.0.0.1 ports 27897 and 8001 and denied direct IPv4, IPv6 and unrelated loopback connections')
  $port=[UInt16]$listeners[0].LocalEndpoint.Port
  if($port -eq 17897){throw 'Unexpected production port'}
  $method=[ClaudeGuardWfpPaths].GetMethod('OpenProxyLease',[Reflection.BindingFlags]'NonPublic,Static',$null,[type[]]@([guid],[string[]],[UInt16]),$null)

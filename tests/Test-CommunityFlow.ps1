@@ -22,5 +22,5 @@ foreach ($state in 'New','PendingTrial','TrialPassed','Active','ExistingOrLegacy
     if ((Get-CommunityAction $r) -cne $expected) {throw "Invalid transition: $state"}
 }
 $source=[IO.File]::ReadAllText("$base\skill\ClaudeGuardWfpPaths.cs")
-if (!$source.Contains('0x7f000001, 27897);') -or $source.Contains('27897, 8001')) {throw 'Unexpected desktop permit'}
-'PASS community wizard stages, missing inputs, conflicts and preview exclusion'
+if (!$source.Contains('0x7f000001, 27897, 8001);')) {throw 'Unexpected desktop permit'}
+'PASS community wizard stages, missing inputs, conflicts and loopback preview scope'
