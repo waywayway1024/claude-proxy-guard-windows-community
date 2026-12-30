@@ -1,0 +1,46 @@
+# Local settings, credentials and exported state
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+*.yaml
+*.yml
+*.json
+*.jsonl
+*.db
+*.sqlite*
+*.log
+*.etl
+*.pcap*
+*.har
+*.dmp
+*.evtx
+*.bak
+*.tmp
+*.lnk
+*.private.*
+State/
+TrialState/
+Isolated04/
+Evidence/
+Reports/
+Removed-*/
+Wire-*/
+Rollback-*/
+# Release assets are built outside the source tree
+*.zip
+*.zip.sha256
+*.exe
+*.dll
+*.bin
+*.7z
+*.rar
+*.tar*
+/releases/
+/dist/
+/build/
+# Keep source-controlled workflow files available for review
+!/.github/workflows/*.yml
+!/.github/workflows/*.yaml
